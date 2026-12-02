@@ -1,0 +1,24 @@
+{
+  "name": "my-web-agent",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "dev": "tsx src/index.ts"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "",
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "@inquirer/core": "^12.1.1",
+    "dotenv": "^18.0.10",
+    "marked": "^18.4.0",
+    "marked-terminal": "^7.3.1"
+  }
+}
