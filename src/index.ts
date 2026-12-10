@@ -5,6 +5,20 @@ import { webPreset } from './preset/web-preset.js';
 import { chatPrompt } from './ui/chat.js';
 import { executeWebTool } from './tools/web-tools.js';
 
+// 1. 兜底处理 Ctrl+C 的强制退出信号（方案一）
+function isPromptCancelled(error: unknown): boolean {
+  return error instanceof Error && error.name === 'ExitPromptError';
+}
+
+process.on('uncaughtException', (error) => {
+  if (isPromptCancelled(error)) {
+    console.log('\n已退出。');
+    process.exit(0);
+  }
+  throw error;
+});
+
+// 2. 初始化服务与上下文
 const web = new WebService();
 const registeredTools: any[] = [];
 
@@ -16,13 +30,15 @@ const ctx = {
   },
 };
 
+// 加载预设
 new PresetContainer(ctx).loadPreset(webPreset);
 
+// 维护对话历史
 const messages: any[] = [
   { role: 'system', content: '你是一个拥有联网搜索能力的智能助手。请根据用户问题，决定是否需要调用 web_search 或 web_fetch。如果工具返回了结果，请结合结果用中文回答用户。' }
 ];
 
-// 核心：流式请求 DeepSeek
+// 3. 流式请求 DeepSeek (完整拼接 tool_calls)
 async function callDeepSeekStream(messages: any[], onChunk: (t: string) => void) {
   const res = await fetch('https://api.deepseek.com/chat/completions', {
     method: 'POST',
@@ -35,7 +51,7 @@ async function callDeepSeekStream(messages: any[], onChunk: (t: string) => void)
       messages,
       tools: registeredTools,
       tool_choice: 'auto',
-      stream: true, // 开启流式
+      stream: true,
     }),
   });
 
@@ -46,7 +62,7 @@ async function callDeepSeekStream(messages: any[], onChunk: (t: string) => void)
   let buffer = '';
   
   let fullContent = '';
-  const toolCalls: any[] = []; // 用于拼接流式返回的工具调用
+  const toolCalls: any[] = []; 
 
   while (true) {
     const { done, value } = await reader.read();
@@ -54,7 +70,7 @@ async function callDeepSeekStream(messages: any[], onChunk: (t: string) => void)
 
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split('\n');
-    buffer = lines.pop() || ''; // 保留最后不完整的一行
+    buffer = lines.pop() || ''; 
 
     for (const line of lines) {
       if (!line.startsWith('data: ')) continue;
@@ -66,13 +82,11 @@ async function callDeepSeekStream(messages: any[], onChunk: (t: string) => void)
         const data = JSON.parse(dataStr);
         const delta = data.choices[0]?.delta;
         
-        // 1. 处理文本流
         if (delta?.content) {
           fullContent += delta.content;
           onChunk(delta.content);
         }
 
-        // 2. 处理工具调用流（难点：JSON 被切碎了）
         if (delta?.tool_calls) {
           for (const tc of delta.tool_calls) {
             const idx = tc.index;
@@ -85,7 +99,7 @@ async function callDeepSeekStream(messages: any[], onChunk: (t: string) => void)
           }
         }
       } catch (e) {
-        // 忽略解析错误（有些空行或心跳包）
+        // 忽略解析异常
       }
     }
   }
@@ -93,9 +107,9 @@ async function callDeepSeekStream(messages: any[], onChunk: (t: string) => void)
   return { content: fullContent, tool_calls: toolCalls.filter(Boolean) };
 }
 
-// 启动 TUI
+// 4. 启动 TUI 并处理对话闭环
 chatPrompt({
-  onMessage: async (userText: string, onChunk, onStatus) => {
+  onMessage: async (userText: string, onChunk, onTrace) => {
     messages.push({ role: 'user', content: userText });
 
     let loopCount = 0;
@@ -107,19 +121,30 @@ chatPrompt({
       if (tool_calls.length > 0) msg.tool_calls = tool_calls;
       messages.push(msg);
 
-      // 如果没有工具调用，代表对话结束
+      // 如果没有工具调用，代表本轮对话结束
       if (tool_calls.length === 0) {
         return;
       }
 
-      // 如果有工具调用，逐个执行
+      // 如果有工具调用，逐个执行并在界面打印 Trace
       for (const toolCall of tool_calls) {
         const fnName = toolCall.function.name;
-        const args = JSON.parse(toolCall.function.arguments);
+        const args = toolCall.function.arguments; 
         
-        onStatus(`🔧 正在执行 ${fnName}...`); // 在 UI 提示工具执行状态
+        // 记录开始时间，打印调用 Trace
+        const startTime = Date.now();
+        onTrace(`调用 ${fnName}，参数: ${args}`);
         
-        const toolResult = await executeWebTool(web, fnName, args);
+        let toolResult = '';
+        try {
+          toolResult = await executeWebTool(web, fnName, JSON.parse(args));
+        } catch (e) {
+          toolResult = `工具执行失败: ${(e as Error).message}`;
+        }
+
+        // 计算耗时，打印完成 Trace
+        const duration = Date.now() - startTime;
+        onTrace(`完成 ${fnName}，耗时: ${duration} ms`);
 
         messages.push({
           role: 'tool',
@@ -127,7 +152,6 @@ chatPrompt({
           content: toolResult,
         });
       }
-      onStatus('正在阅读工具结果并思考...');
       loopCount++;
     }
     onChunk('\n(达到最大工具调用次数限制)');
