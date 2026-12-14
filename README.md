@@ -67,6 +67,8 @@ interface SiteAdapter {
 
 目前内置 `zhihu-member`：知乎用户主页 `/people/{token}` 的 HTML 一律 403（`code 40353 请您登录后查看更多`），但 `api/v4/members/{token}?include=answer_count,...` 在**移动端 UA** 下返回 200，能拿到回答数、文章数、关注者、获赞等计数，渲染成结构化文本交给模型，并标注抓取时刻。模型不需要知道反爬细节，照常 `web_fetch` 主页即可。
 
+除了 `web_fetch`，`web_search` 也会顺手回填：如果检索结果（或摘要正文里出现的链接）命中适配器，就把读数直接附在检索结果前面，避免模型「懒得再抓一次网页」而退回用旧统计外推。
+
 **3. DSH 风格的预设化插件**
 
 `PresetContainer` 复刻了 Cordis 的核心机制：插件用 `inject` 声明依赖，容器加载前先递归加载依赖插件，再检查上下文中对应 key 是否存在，并带环检测。

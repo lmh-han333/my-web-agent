@@ -26,9 +26,11 @@ export const ZHIHU_COUNT_FIELDS: Record<string, string> = {
 };
 
 /**
- * 从知乎用户主页 URL 里取 url_token。
- * 支持 /people/{token}、/people/{token}/、/org/{token}；token 可能是中文或用户 ID。
- * 不是知乎用户主页时返回 null。
+ * 从知乎相关 URL 里取用户 token。
+ * 支持三种形式：
+ *   - /people/{token}、/org/{token}（用户主页，HTML 会 403）
+ *   - /api/v4/members/{token}（模型有时会直接猜这个接口地址）
+ * token 可能是中文或用户 ID。不是知乎用户相关页面时返回 null。
  */
 export function zhihuMemberToken(rawUrl: string): string | null {
   let u: URL;
@@ -39,7 +41,9 @@ export function zhihuMemberToken(rawUrl: string): string | null {
   }
   if (!/(^|\.)zhihu\.com$/i.test(u.hostname)) return null;
 
-  const m = u.pathname.match(/^\/(?:people|org)\/([^/]+)\/?$/i);
+  const m =
+    u.pathname.match(/^\/(?:people|org)\/([^/]+)\/?$/i) ??
+    u.pathname.match(/^\/api\/v4\/members\/([^/]+)\/?$/i);
   if (!m) return null;
 
   const token = m[1];

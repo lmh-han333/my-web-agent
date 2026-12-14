@@ -168,10 +168,19 @@ export class Agent {
           });
 
           const answer = pickAnswer(res.content, res.reasoning);
-          if (answer) {
+          if (answer && !looksLikeScratchpad(answer)) {
             this.messages.push({ role: 'assistant', content: answer });
             this.trace?.assistant(answer);
             return { answer, steps: step + 1, timedOut: false };
+          }
+          if (answer) {
+            // 拿到的是思考草稿（英文自我对话、试算片段），交给整理器压成一句答案
+            const condensed = await this.condenseIntoAnswer(res.reasoning || answer);
+            if (condensed) {
+              this.messages.push({ role: 'assistant', content: condensed });
+              this.trace?.assistant(condensed);
+              return { answer: condensed, steps: step + 1, timedOut: false };
+            }
           }
         } catch {
           // 收尾请求失败就换下一条话术，最后用已有内容兜底
@@ -180,7 +189,12 @@ export class Agent {
       }
     }
 
-    const salvaged = pickAnswer(lastContent, lastReasoning);
+    let salvaged = pickAnswer(lastContent, lastReasoning);
+    if (salvaged && looksLikeScratchpad(salvaged)) {
+      const condensed = await this.condenseIntoAnswer(lastReasoning || salvaged);
+      if (condensed) salvaged = condensed;
+    }
+
     return {
       answer:
         salvaged ||
@@ -188,6 +202,45 @@ export class Agent {
       steps: step,
       timedOut,
     };
+  }
+
+  /**
+   * 把「思考草稿」压成一句最终答案。
+   *
+   * 失败模式（bench 轨迹复盘）：模型整轮都在英文自我对话里试算（"Need exact figure.
+   * Let's fetch… Wait, adjusted = …"），content 为空，兜底逻辑把这段草稿直接当答案交了。
+   * 所以这里单独发一次「只做整理」的请求：给问题 + 草稿，要求输出结论句，禁止复述推理。
+   */
+  private async condenseIntoAnswer(raw: string): Promise<string> {
+    if (this.deadline != null && this.deadline - Date.now() < 3_000) return '';
+    if (this.signal?.aborted) return '';
+
+    const question = this.messages.find(m => m.role === 'user')?.content ?? '';
+
+    try {
+      const res = await this.llm.chat(
+        [
+          {
+            role: 'system',
+            content:
+              '你是答案整理器。把给定的思考过程整理成最终答案：第一句给结论（具体数值、名词或选项），' +
+              '必要时再补一句依据。不要复述推理步骤，不要把自我提问、试算草稿写进去；' +
+              '答案语言与问题一致（中文问题用中文回答）。',
+          },
+          {
+            role: 'user',
+            content: `问题：${question}\n\n思考过程：\n${raw.slice(-4000)}\n\n请只输出最终答案。`,
+          },
+        ],
+        { stream: false, temperature: 0, signal: this.signal },
+      );
+
+      const text = (res.content ?? '').trim();
+      if (!text || looksLikeScratchpad(text)) return '';
+      return text.slice(0, 600);
+    } catch {
+      return '';
+    }
   }
 
   private async execute(name: string, args: Record<string, unknown>): Promise<string> {
@@ -233,4 +286,35 @@ export function pickAnswer(content: string, reasoning?: string): string {
     .trim();
 
   return tail.slice(0, 600);
+}
+
+/**
+ * 判断一段文本是不是「思考草稿」而不是答案。
+ *
+ * 特征：几乎全是英文、充满自我对话（Let's / Wait / Maybe / I need）、
+ * 或者是「Need exact …, Let me try …」这种祈使式独白。
+ * 中文结论、带数字的中文句子都不会被误判。
+ */
+export function looksLikeScratchpad(text: string): boolean {
+  const t = (text ?? '').trim();
+  if (!t) return false;
+
+  const letters = (t.match(/[A-Za-z]/g) ?? []).length;
+  const cjk = (t.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const total = letters + cjk;
+  if (total === 0) return false;
+
+  const asciiRatio = letters / total;
+
+  // 祈使/自问式开头，最典型的草稿
+  if (/^(need|let's|let me|wait|hmm|okay so|maybe|actually|i need|i should)\b/i.test(t)) return true;
+
+  // 英文自我对话的强信号
+  const monologue = /\b(let's|let me|wait|hmm|maybe try|i should|i need|so that gives|that gives|not available|try fetching)\b/i.test(t);
+
+  // 长英文 + 大量问号/破折号式自我质询，且几乎没有中文
+  if (asciiRatio > 0.85 && letters > 40) return true;
+  if (monologue && asciiRatio > 0.5) return true;
+
+  return false;
 }

@@ -51,6 +51,14 @@ export function createWebSearchTool(web: WebService, opts: WebSearchToolOptions 
         `检索「${query}」命中 ${result.results.length} 条（融合后端: ${result.providerId}，耗时 ${tookMs}ms）`,
       ];
 
+      // 结果里若出现被适配器接管的站点（如知乎用户主页），顺手取回结构化读数，
+      // 免得模型因为「不想再抓一次网页」而退回用旧统计外推。
+      const readings = await enrichWithSiteReadings(web, result.results);
+      if (readings.size > 0) {
+        lines.push('', '『平台结构化读数』（来自站点公开接口，抓取时刻见末行，可直接作为答案依据）');
+        for (const [url, text] of readings) lines.push(`- ${summarizeReading(text)}`, `  来源: ${url}`);
+      }
+
       result.results.forEach((item, i) => {
         lines.push('', formatItem(item, i + 1));
       });
@@ -107,6 +115,53 @@ export function createWebFetchTool(web: WebService, opts: { maxChars?: number } 
       return `${header}\n\n${body}`;
     },
   };
+}
+
+/**
+ * 检索结果里出现「被站点适配器接管」的链接时，顺手取回结构化读数。
+ * 候选 URL 包含结果自身的 URL，以及摘要正文里出现的 URL
+ * （很多页面会在正文里引用当事人主页，如知乎问答里的 zhihu.com/people/xxx）。
+ * 只取前 2 个，避免一次检索拖慢整轮。
+ */
+async function enrichWithSiteReadings(
+  web: WebService,
+  items: WebSearchItem[],
+): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  // 适配器是可选能力：极简的 WebService 实现（或测试替身）可以没有它
+  if (typeof web.matchAdapter !== 'function' || typeof web.describeSite !== 'function') return out;
+
+  const urlRe = /https?:\/\/[^\s)\]"'”，。；]+/g;
+
+  const candidates: string[] = [];
+  for (const it of items) {
+    const found = [it.url, ...(it.summary.match(urlRe) ?? [])];
+    for (const raw of found) {
+      const u = raw.replace(/[.,;)]+$/, '');
+      if (!web.matchAdapter(u)) continue;
+      if (!candidates.includes(u)) candidates.push(u);
+    }
+  }
+
+  for (const url of candidates.slice(0, 2)) {
+    try {
+      const r = await web.describeSite(url, 8_000);
+      if (r?.text) out.set(url, r.text);
+    } catch {
+      // 取不到就算了，不阻塞检索结果
+    }
+  }
+  return out;
+}
+
+/** 把结构化读数压成一行：只保留「标签：数字」和抓取时刻 */
+function summarizeReading(text: string): string {
+  const picked: string[] = [];
+  for (const line of text.split('\n')) {
+    const t = line.trim();
+    if (/^[^\s：]{1,8}：\d+$/.test(t) || /^抓取时刻：/.test(t)) picked.push(t);
+  }
+  return picked.length ? picked.join(' | ') : text.replace(/\s+/g, ' ').slice(0, 200);
 }
 
 function formatItem(item: WebSearchItem, index: number): string {

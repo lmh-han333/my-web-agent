@@ -14,6 +14,9 @@ test('zhihuMemberToken: 识别用户主页并取出 token', () => {
   assert.equal(zhihuMemberToken('https://www.zhihu.com/people/marrymea?utm=1'), 'marrymea');
   assert.equal(zhihuMemberToken('https://zhihu.com/people/eb67c87bde5ed3b991f942e7d4b81838'), 'eb67c87bde5ed3b991f942e7d4b81838');
   assert.equal(zhihuMemberToken('https://www.zhihu.com/org/some-org'), 'some-org');
+  // 模型有时会直接猜接口路径
+  assert.equal(zhihuMemberToken('https://www.zhihu.com/api/v4/members/MarryMea'), 'MarryMea');
+  assert.equal(zhihuMemberToken('https://www.zhihu.com/api/v4/members/MarryMea?include=answer_count'), 'MarryMea');
   // 中文 token 需要解码
   assert.equal(zhihuMemberToken('https://www.zhihu.com/people/%E5%BC%A0%E4%B8%89'), '张三');
 });

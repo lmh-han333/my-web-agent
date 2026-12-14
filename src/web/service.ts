@@ -29,6 +29,48 @@ export class WebService {
     return this;
   }
 
+  /** 该 URL 是否被某个适配器接管（不做网络请求） */
+  matchAdapter(url: string): string | null {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return null;
+    }
+    for (const a of this.adapters) {
+      try {
+        if (a.match(parsed)) return a.id;
+      } catch {
+        // 适配器自身报错就跳过
+      }
+    }
+    return null;
+  }
+
+  /**
+   * 只问适配器，不走通用抓取。
+   * 用于「检索结果里出现了被反爬站点的链接」时顺手取回结构化读数。
+   */
+  async describeSite(url: string, timeoutMs = 8_000): Promise<{ adapterId: string; text: string } | null> {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return null;
+    }
+
+    for (const a of this.adapters) {
+      try {
+        if (!a.match(parsed)) continue;
+        const r = await a.read(parsed, { timeoutMs });
+        if (r?.content) return { adapterId: a.id, text: r.content };
+      } catch {
+        // 忽略，交给下一个适配器
+      }
+    }
+    return null;
+  }
+
   registerSearchProvider(p: WebSearchProvider): this {
     this.searchProviders.set(p.id, p);
     return this;
