@@ -3,6 +3,7 @@ import { DeepSeekSearchProvider } from '../web/providers/deepseek-search.js';
 import { BingSearchProvider } from '../web/providers/bing-search.js';
 import { So360SearchProvider } from '../web/providers/so360-search.js';
 import { createHttpFetchProvider } from '../web/providers/http-fetch.js';
+import { defaultSiteAdapters } from '../web/site-adapters.js';
 import { createWebFetchTool, createWebSearchTool } from '../tools/web-tools.js';
 import { createWriteFileTool } from '../tools/fs-tools.js';
 
@@ -43,6 +44,8 @@ export const webPreset: Preset = {
       inject: ['web'],
       apply(ctx: AppContext) {
         ctx.web.registerFetchProvider(createHttpFetchProvider({ timeoutMs: 15_000 }));
+        // 站点适配器优先于通用抓取：知乎主页被反爬时改走它的公开接口
+        for (const a of defaultSiteAdapters()) ctx.web.registerAdapter(a);
       },
     },
 

@@ -85,3 +85,17 @@ export interface WebFetchProvider {
   readonly id: string;
   fetch(req: WebFetchRequest): Promise<WebFetchResult>;
 }
+
+// ============ 站点适配器 ============
+
+/**
+ * 站点适配器：某些站点页面被反爬（403 / 登录墙）但公开接口仍可读。
+ * 适配器命中时优先执行；返回 null 或抛错都会回退到通用抓取后端。
+ */
+export interface SiteAdapter {
+  readonly id: string;
+  /** 是否接管该 URL */
+  match(url: URL): boolean;
+  /** 结构化读取；无法处理时返回 null */
+  read(url: URL, opts: { timeoutMs: number }): Promise<WebFetchResult | null>;
+}

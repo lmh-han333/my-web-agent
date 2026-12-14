@@ -53,6 +53,20 @@
 - 去掉 `script`/`style`/`nav`/`footer` 等噪音，块级标签转行，实体解码；
 - 2MB 下载上限、20000 字符正文上限，二进制内容（图片/PDF）直接跳过不塞进上下文。
 
+**2.5 站点适配器：页面被反爬时改走公开接口**
+
+有些站点的正文对爬虫是关着的（403 / 登录墙），但它的公开接口仍然可读。`SiteAdapter` 就是「这个 URL 我知道怎么读」的插件，命中即优先执行，失败再回退通用抓取：
+
+```ts
+interface SiteAdapter {
+  id: string;
+  match(url: URL): boolean;
+  read(url: URL, opts: { timeoutMs: number }): Promise<WebFetchResult | null>;
+}
+```
+
+目前内置 `zhihu-member`：知乎用户主页 `/people/{token}` 的 HTML 一律 403（`code 40353 请您登录后查看更多`），但 `api/v4/members/{token}?include=answer_count,...` 在**移动端 UA** 下返回 200，能拿到回答数、文章数、关注者、获赞等计数，渲染成结构化文本交给模型，并标注抓取时刻。模型不需要知道反爬细节，照常 `web_fetch` 主页即可。
+
 **3. DSH 风格的预设化插件**
 
 `PresetContainer` 复刻了 Cordis 的核心机制：插件用 `inject` 声明依赖，容器加载前先递归加载依赖插件，再检查上下文中对应 key 是否存在，并带环检测。
@@ -161,13 +175,14 @@ src/
     ├── router.ts          多后端调度（parallel / fallback / 超时）
     ├── normalize.ts       URL 归一化 + RRF 融合
     ├── html.ts            实体解码 / HTML 转文本 / 编码识别
+    ├── site-adapters.ts   站点适配器（反爬站点改走公开接口，如知乎计数）
     ├── types.ts           接口定义
     └── providers/
         ├── deepseek-search.ts
         ├── bing-search.ts
         ├── so360-search.ts
         └── http-fetch.ts
-tests/                     31 个用例：融合、路由、编码、沙箱、Agent 循环、轨迹
+tests/                     42 个用例：融合、路由、编码、沙箱、适配器、Agent 循环、轨迹
 ```
 
 ## 实战复盘（Harness Bench 练习榜）
