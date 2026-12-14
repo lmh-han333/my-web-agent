@@ -11,3 +11,4 @@ math_trace.jsonl
 .DS_Store
 # 平台 Runner 二进制，不入库
 harness-bench
+answer.txt

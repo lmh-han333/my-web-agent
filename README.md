@@ -121,7 +121,7 @@ node dist/my-agent.cjs --baseurl https://bench.ainami.tech/model/v1 --key <临�
 - **代理**：模型请求走 `HTTP(S)_PROXY` + `NODE_EXTRA_CA_CERTS`（undici `ProxyAgent`，只对模型请求生效，网页抓取仍走直连）；
 - **模型名**：先读 `BENCH_MODEL`，再探测 `GET /models`，最后退到常见默认值，遇到「模型不存在」自动换下一个；
 - **轨迹**：`seq` 从 0 连续、`turn` 从 1（system 用 0）、`time` 为毫秒；`assistant` 记录只写 `content`（多写字段会被判 `output_error`）；凭据在写入前统一抹掉；
-- **时间预算**：`AGENT_BUDGET_MS`（默认 100s），工具循环留 30s 余量；
+- **时间预算**：`AGENT_BUDGET_MS`（默认 55s）。平台预检只给 60s，正式题 180s，取 55s 既能过预检又远大于实测耗时（13~33s）；到点还有**看门狗**强制交出一份合法结果，避免平台先杀进程导致整题记超时；
 - **强制收尾**：轮数用完后会再发一次不带工具的请求，逼模型给结论，避免「检索了一堆但没有答案」。
 
 给 runner 的启动命令是 `bash run.sh`，它做了几件平台环境下必须做的事：

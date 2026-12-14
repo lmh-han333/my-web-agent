@@ -143,7 +143,9 @@ async function main(): Promise<void> {
   }
 
   const { baseUrl, key, prompt } = parsed;
-  const budgetMs = Number(process.env.AGENT_BUDGET_MS ?? 100_000);
+  // 单题时间预算。平台的预检只给 60s，正式题 180s，所以默认取 55s：
+  // 既能在预检里安全收尾，也远大于实测的单题耗时（13~33s）。
+  const budgetMs = Number(process.env.AGENT_BUDGET_MS ?? 55_000);
   const deadline = Date.now() + budgetMs;
 
   const config = loadConfig();
@@ -152,13 +154,29 @@ async function main(): Promise<void> {
 
   const written = new Map<string, { absPath: string; bytes: number }>();
 
+  // 看门狗：预检只给 60s，如果模型侧卡住（网络抖动、网关排队），平台会先杀进程，
+  // 整道题直接记「超时」0 分。到点自己先交一份合法结果，至少让这题进评判。
+  const watchdog = setTimeout(() => {
+    process.stderr.write('[warn] 到达时间预算上限，强制提交当前结果\n');
+    emit({
+      answer: '（到达时间上限，未能给出完整结论）',
+      outputs: [...written.entries()].map(([rel, info]) => ({
+        path: rel,
+        content: describeFile(info.absPath, info.bytes),
+      })),
+      trace: trace.filePath,
+    });
+  }, Math.max(5_000, budgetMs - 4_000));
+  watchdog.unref?.();
+
   const models = await resolveModelCandidates(baseUrl, key, dispatcher);
   const llm = new LlmClient(
     {
       baseUrl,
       apiKey: key,
       models,
-      timeoutMs: Math.max(20_000, budgetMs - 20_000),
+      // 单次模型请求别把整个预算吃光：卡住时要尽早失败，好让收尾逻辑接上
+      timeoutMs: Math.max(15_000, Math.round(budgetMs / 2)),
       maxRetries: 1,
     },
     dispatcher,
@@ -176,15 +194,15 @@ async function main(): Promise<void> {
     systemPrompt: SYSTEM_PROMPT,
     tools,
     maxSteps: 5,
-    // 留出 30s 给「强制收尾」那一次不带工具的请求
-    deadline: deadline - 30_000,
+    // 留 12s 给「强制收尾」那一次不带工具的请求
+    deadline: deadline - 12_000,
     trace,
   });
 
   trace.system(SYSTEM_PROMPT);
 
   // 附件预处理：题目里点名了文本文件，就先用 web_fetch 抓进上下文
-  const attachments = await loadTextAttachments(prompt, ctx.web, deadline - Date.now() - 30_000);
+  const attachments = await loadTextAttachments(prompt, ctx.web, deadline - Date.now() - 12_000);
   for (const att of attachments) {
     trace.context(`附件 ${att.url}${att.title ? `（${att.title}）` : ''}\n${att.content}`, att.url);
   }
@@ -200,6 +218,7 @@ async function main(): Promise<void> {
     const result = await agent.run(userInput);
     answer = result.answer;
   } catch (e) {
+    clearTimeout(watchdog);
     trace.assistant(`执行失败: ${(e as Error).message}`);
     process.stderr.write(`执行失败: ${(e as Error).message}\n`);
     emit({
@@ -209,6 +228,8 @@ async function main(): Promise<void> {
     });
     return;
   }
+
+  clearTimeout(watchdog);
 
   const outputs = [...written.entries()].map(([rel, info]) => ({
     path: rel,

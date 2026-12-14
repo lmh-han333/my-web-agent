@@ -118,7 +118,7 @@ export class Agent {
         }
         const ms = Date.now() - startedAt;
 
-        this.trace?.tool(name, args, result, Date.now());
+        this.trace?.tool(name, args, result, startedAt, Date.now());
         this.hooks.onToolEnd?.(name, result, ms);
 
         this.messages.push({

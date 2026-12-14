@@ -59,13 +59,29 @@ export class TraceRecorder {
     this.write({ role: 'assistant', content });
   }
 
-  tool(name: string, args: Record<string, unknown>, result: string, endTime?: number): void {
+  /**
+   * 工具调用记录。
+   *
+   * time 取「调用开始时刻」、end_time 取「结束时刻」。bench 会校验
+   * end_time 不早于 time；如果 time 用写盘那一刻的时间，写盘比 end_time 晚，
+   * 就会出现 time > end_time，直接被判 output_error。
+   */
+  tool(
+    name: string,
+    args: Record<string, unknown>,
+    result: string,
+    startedAt?: number,
+    endedAt?: number,
+  ): void {
+    const start = startedAt ?? Date.now();
+    const end = Math.max(endedAt ?? start, start);
     this.write({
       role: 'tool',
+      time: start,
       name,
       arguments: args,
       result,
-      ...(endTime ? { end_time: endTime } : {}),
+      end_time: end,
     });
   }
 
@@ -79,13 +95,15 @@ export class TraceRecorder {
     return this.filePath;
   }
 
-  private write(record: Omit<TraceRecord, 'seq' | 'time' | 'turn'> & { turn?: number }): void {
+  private write(
+    record: Omit<TraceRecord, 'seq' | 'time' | 'turn'> & { turn?: number; time?: number },
+  ): void {
     if (this.closed) return;
 
     const full: TraceRecord = {
       seq: this.seq++,
       turn: record.turn ?? this.turn,
-      time: Date.now(),
+      time: record.time ?? Date.now(),
       role: record.role,
       ...(record.content !== undefined ? { content: this.clean(record.content) } : {}),
       ...(record.name !== undefined ? { name: record.name } : {}),
