@@ -100,7 +100,11 @@ export function createWebFetchTool(web: WebService, opts: { maxChars?: number } 
         .filter(Boolean)
         .join('\n');
 
-      return `${header}\n\n${r.content}${r.truncated ? '\n\n（内容过长，已截断）' : ''}`;
+      const body = r.content.trim()
+        ? `${r.content}${r.truncated ? '\n\n（内容过长，已截断）' : ''}`
+        : '（这个页面没有可提取的正文：可能是 JS 渲染、需要登录或被反爬拦截。换一个来源，或直接用搜索摘要作答。）';
+
+      return `${header}\n\n${body}`;
     },
   };
 }

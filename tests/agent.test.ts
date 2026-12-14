@@ -132,6 +132,19 @@ test('TraceRecorder：seq 连续、字段合法、一行一个 JSON', () => {
   assert.doesNotMatch(fs.readFileSync(file, 'utf-8'), /sk-secret-1234567890/, '凭据必须被抹掉');
 });
 
+test('Agent：content 为空时用 reasoning_content 兜底，不交白卷', async () => {
+  // 思考型模型常见行为：只往 reasoning_content 里写，content 一直是空串
+  const fake = {
+    async chat(): Promise<ChatResponse> {
+      return { content: '', reasoning: '分析……\n最终结论：42', toolCalls: [], model: 'fake' };
+    },
+  } as unknown as LlmClient;
+
+  const agent = new Agent({ llm: fake, systemPrompt: 's', tools: [echoTool], maxSteps: 2 });
+  const r = await agent.run('x');
+  assert.match(r.answer, /42/);
+});
+
 test('Agent 与 Trace 联动：工具调用会落进轨迹', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace2-'));
   const trace = new TraceRecorder(path.join(dir, 't.jsonl'));

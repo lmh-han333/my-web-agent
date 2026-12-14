@@ -74,6 +74,7 @@ export class Agent {
     this.trace?.user(userInput);
 
     let lastContent = '';
+    let lastReasoning = '';
     let timedOut = false;
     let step = 0;
 
@@ -91,6 +92,7 @@ export class Agent {
       });
 
       lastContent = res.content || lastContent;
+      lastReasoning = res.reasoning || lastReasoning;
 
       const assistantMsg: ChatMessage = {
         role: 'assistant',
@@ -101,7 +103,8 @@ export class Agent {
       this.trace?.assistant(res.content ?? '', res.toolCalls);
 
       if (res.toolCalls.length === 0) {
-        return { answer: res.content.trim(), steps: step + 1, timedOut: false };
+        const answer = pickAnswer(res.content, res.reasoning);
+        if (answer) return { answer, steps: step + 1, timedOut: false };
       }
 
       for (const call of res.toolCalls) {
@@ -130,41 +133,57 @@ export class Agent {
       }
     }
 
-    return this.finish(lastContent, timedOut, step);
+    return this.finish(lastContent, lastReasoning, timedOut, step);
   }
 
   /**
-   * 收尾：如果循环是因为轮数/时间用完而结束，且最后一条是工具结果，
-   * 就再发一次「不带工具」的请求，逼模型把结论说出来，
-   * 避免出现「检索了一堆但没答案」的情况。
+   * 收尾：循环因为轮数/时间用完而结束时，再发「不带工具」的请求逼模型给结论。
+   *
+   * 实测失败模式（bench 轨迹复盘）：模型把 5 轮全用在检索上，每轮 content 都是空的，
+   * 只用 reasoning_content 思考，最后交出的答案是「（达到最大工具调用轮数）」这种废话。
+   * 所以这里做三件事：多试一次更短的要求、content 空时接受思维链里的结论、再不行才兜底。
    */
-  private async finish(lastContent: string, timedOut: boolean, step: number): Promise<AgentRunResult> {
+  private async finish(
+    lastContent: string,
+    lastReasoning: string,
+    timedOut: boolean,
+    step: number,
+  ): Promise<AgentRunResult> {
     const lastRole = this.messages[this.messages.length - 1]?.role;
-    const hasSlack = this.deadline == null || this.deadline - Date.now() > 15_000;
+    const hasSlack = this.deadline == null || this.deadline - Date.now() > 10_000;
 
     if (lastRole === 'tool' && hasSlack && !this.signal?.aborted) {
-      try {
-        const res = await this.llm.chat(
-          [
-            ...this.messages,
-            { role: 'user', content: '（系统提示）资料已经够了，请直接输出最终答案，不要再调用任何工具。' },
-          ],
-          { stream: Boolean(this.hooks.onDelta), onDelta: this.hooks.onDelta, signal: this.signal },
-        );
+      const nudges = [
+        '（系统提示）资料已经够了，请直接输出最终答案，不要再调用任何工具。',
+        '（系统提示）只输出最终答案本身：一句话，给出最具体的数值或名词，不要解释检索过程。',
+      ];
 
-        if (res.content.trim()) {
-          this.messages.push({ role: 'assistant', content: res.content });
-          this.trace?.assistant(res.content);
-          return { answer: res.content.trim(), steps: step + 1, timedOut: false };
+      for (const nudge of nudges) {
+        try {
+          const res = await this.llm.chat([...this.messages, { role: 'user', content: nudge }], {
+            stream: Boolean(this.hooks.onDelta),
+            onDelta: this.hooks.onDelta,
+            signal: this.signal,
+            temperature: 0,
+          });
+
+          const answer = pickAnswer(res.content, res.reasoning);
+          if (answer) {
+            this.messages.push({ role: 'assistant', content: answer });
+            this.trace?.assistant(answer);
+            return { answer, steps: step + 1, timedOut: false };
+          }
+        } catch {
+          // 收尾请求失败就换下一条话术，最后用已有内容兜底
         }
-      } catch {
-        // 收尾请求失败就用已有内容兜底
+        if (!hasSlack) break;
       }
     }
 
+    const salvaged = pickAnswer(lastContent, lastReasoning);
     return {
       answer:
-        lastContent.trim() ||
+        salvaged ||
         (timedOut ? '（已到时间上限，未能给出完整结论）' : '（达到最大工具调用轮数，未能给出最终结论）'),
       steps: step,
       timedOut,
@@ -192,4 +211,26 @@ function safeParseArgs(raw: string): Record<string, unknown> {
   } catch {
     return { __raw: raw };
   }
+}
+
+/**
+ * 从一次响应里取答案。
+ *
+ * 思考型模型常见「content 空、结论只写在 reasoning_content 里」，直接判空会让整题交白卷；
+ * 所以 content 为空时退一步从思维链末尾捞一段，至少把模型推出来的结论交出去。
+ */
+export function pickAnswer(content: string, reasoning?: string): string {
+  const text = (content ?? '').trim();
+  if (text) return text;
+  if (!reasoning) return '';
+
+  const tail = reasoning
+    .split('\n')
+    .map(line => line.trim())
+    .filter(line => line && !/^[#*\-`>]+$/.test(line))
+    .slice(-4)
+    .join(' ')
+    .trim();
+
+  return tail.slice(0, 600);
 }

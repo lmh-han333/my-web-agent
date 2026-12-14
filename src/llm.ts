@@ -38,6 +38,8 @@ export interface ChatResponse {
   content: string;
   toolCalls: ToolCall[];
   model: string;
+  /** 思考型模型的思维链。content 为空时用它兜底，避免「明明想了却交白卷」 */
+  reasoning?: string;
   usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
 }
 
@@ -187,11 +189,14 @@ async function parseJson(res: Awaited<ReturnType<typeof fetch>>): Promise<ChatRe
     choices?: Array<{ message?: { content?: string | null; tool_calls?: ToolCall[] } }>;
     usage?: ChatResponse['usage'];
   };
-  const message = data.choices?.[0]?.message;
+  const message = data.choices?.[0]?.message as
+    | { content?: string | null; reasoning_content?: string | null; tool_calls?: ToolCall[] }
+    | undefined;
   return {
     content: message?.content ?? '',
     toolCalls: normalizeToolCalls(message?.tool_calls ?? []),
     model: data.model ?? '',
+    reasoning: message?.reasoning_content ?? undefined,
     usage: data.usage,
   };
 }
@@ -203,6 +208,7 @@ async function parseSse(res: Awaited<ReturnType<typeof fetch>>, onDelta?: (t: st
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
   let content = '';
+  let reasoning = '';
   let usage: ChatResponse['usage'];
   const toolCalls: ToolCall[] = [];
 
@@ -233,6 +239,9 @@ async function parseSse(res: Awaited<ReturnType<typeof fetch>>, onDelta?: (t: st
         content += delta.content;
         onDelta?.(delta.content);
       }
+      if (typeof delta.reasoning_content === 'string' && delta.reasoning_content) {
+        reasoning += delta.reasoning_content;
+      }
 
       for (const tc of delta.tool_calls ?? []) {
         const idx: number = tc.index ?? toolCalls.length;
@@ -246,7 +255,13 @@ async function parseSse(res: Awaited<ReturnType<typeof fetch>>, onDelta?: (t: st
     }
   }
 
-  return { content, toolCalls: normalizeToolCalls(toolCalls.filter(Boolean)), model: '', usage };
+  return {
+    content,
+    toolCalls: normalizeToolCalls(toolCalls.filter(Boolean)),
+    model: '',
+    reasoning: reasoning || undefined,
+    usage,
+  };
 }
 
 function normalizeToolCalls(calls: ToolCall[]): ToolCall[] {
