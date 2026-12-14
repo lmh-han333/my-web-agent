@@ -1,6 +1,6 @@
 # my-web-agent
 
-一个用 TypeScript 写的**最小联网调研 Agent**：模型自己决定要不要检索、检索哪个词、读哪个网页，读完再回答。
+![CI](https://github.com/lmh-han333/my-web-agent/actions/workflows/ci.yml/badge.svg)`r`n`r`n一个用 TypeScript 写的**最小联网调研 Agent**：模型自己决定要不要检索、检索哪个词、读哪个网页，读完再回答。
 
 项目参考 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（DSH / Cordis）的思路，但把它**裁到最小可运行形态**：一个插件容器、三个插件、三个工具、两个入口。
 

@@ -9,9 +9,3 @@ math_trace.jsonl
 /tmp/
 *.log
 .DS_Store
-# 平台 Runner 二进制，不入库
-harness-bench
-answer.txt
-
-# CI 流水线待 token 具备 workflow 权限后再启用
-.github/workflows/ci.yml
