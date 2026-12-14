@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - run: npm ci
+
+      # 单元测试不联网、不读 .env，所以 CI 里可以直接跑
+      - name: 类型检查
+        run: npm run typecheck
+
+      - name: 单元测试
+        run: npm test
+
+      - name: 构建（bench 入口 + TUI 入口）
+        run: npm run build
+
+      - name: 检查构建产物存在
+        run: |
+          ls -l dist/my-agent.cjs dist/my-agent-tui.mjs
+          test -s dist/my-agent.cjs
+          test -s dist/my-agent-tui.mjs
