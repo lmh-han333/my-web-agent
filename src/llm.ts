@@ -150,18 +150,30 @@ export class LlmClient {
   }
 }
 
-/** 组装 dispatcher：有代理就走代理，并把 NODE_EXTRA_CA_CERTS 里的 CA 装上 */
+/** 组装 dispatcher：有代理就走代理，并把平台下发的临时 CA 装上 */
 export function buildDispatcher(): Dispatcher | undefined {
-  const proxyUrl =
+  const rawProxy =
     process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy;
-  const caPath = process.env.NODE_EXTRA_CA_CERTS;
-  const ca = caPath && fs.existsSync(caPath) ? fs.readFileSync(caPath) : undefined;
+
+  // 平台可能只给 host:port，undici 要求带协议
+  const proxyUrl =
+    rawProxy && !/^[a-z][a-z0-9+.-]*:\/\//i.test(rawProxy) ? `http://${rawProxy}` : rawProxy;
+
+  // 不同工具链给的 CA 环境变量不一样：node 认 NODE_EXTRA_CA_CERTS，curl/openssl 系认 SSL_CERT_FILE
+  const ca = [process.env.NODE_EXTRA_CA_CERTS, process.env.SSL_CERT_FILE]
+    .filter((p): p is string => Boolean(p) && fs.existsSync(p as string))
+    .map(p => fs.readFileSync(p))
+    .reduce<Buffer | undefined>((acc, buf) => (acc ? Buffer.concat([acc, buf]) : buf), undefined);
 
   if (proxyUrl) {
-    // 代理做 TLS 中间人时需要信任临时 CA；没给 CA 又必须连通时只能放开校验，这属于显式降级
+    // 代理做 TLS 中间人时必须信任临时 CA，否则握手直接失败。
+    // 没有 CA 时只能显式放开校验——这属于降级，会打一条 stderr 提示，别让它悄悄发生。
+    if (!ca) {
+      process.stderr.write('[warn] 走代理但没找到临时 CA，已放开 TLS 校验（仅影响模型请求）\n');
+    }
     return new ProxyAgent({
       uri: proxyUrl,
-      requestTls: { ca, rejectUnauthorized: Boolean(ca) ? true : false },
+      requestTls: { ca, rejectUnauthorized: Boolean(ca) },
       proxyTls: { ca },
     });
   }
