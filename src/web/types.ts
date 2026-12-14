@@ -1,22 +1,87 @@
-// ============ 搜索相关 ============
+/**
+ * Web 检索层的公共类型。
+ *
+ * 设计要点：search 与 fetch 都是「能力接口 + 多实现」的形式，
+ * 上层（WebService / Router / Tool）只依赖接口，不依赖具体后端。
+ */
+
+// ============ 搜索 ============
+
 export interface WebSearchRequest {
   query: string;
+  /** 期望条数，后端可自行截断 */
   maxResults?: number;
+  /** 单次后端调用超时，默认 15s */
+  timeoutMs?: number;
+}
+
+export interface WebSearchItem {
+  title: string;
+  url: string;
+  /** 给模型看的摘要（可能被后端直接返回正文片段） */
+  summary: string;
+  /** 原始搜索摘要 */
+  snippet?: string;
+  /** 发布时间，ISO 字符串 */
+  date?: string;
+  /** 站点名 */
+  siteName?: string;
+  /** 权威度（DeepSeek 检索接口返回 1~5） */
+  authority?: number;
+  /** 后端自带的重排分（DeepSeek 检索接口返回） */
+  rerankScore?: number;
+  /** 哪些后端命中过该结果，融合后可能是多个，如 ['deepseek','bing'] */
+  sources?: string[];
+  /** 融合排序分（RRF） */
+  score?: number;
 }
 
 export interface WebSearchResult {
   query: string;
-  results: Array<{
-    title: string;
-    url: string;
-    summary: string;
-    content?: string;
-  }>;
   providerId: string;
+  results: WebSearchItem[];
+  /** 是否因为条数限制被截断 */
   truncated?: boolean;
+  /** 该后端耗时（毫秒） */
+  tookMs?: number;
+  /** 该后端的错误信息（融合模式下用于汇报降级情况） */
+  errors?: string[];
 }
 
 export interface WebSearchProvider {
   readonly id: string;
+  /** 展示名，例如「DeepSeek 检索」 */
+  readonly label?: string;
+  /** 融合时的权重，默认 1 */
+  readonly weight?: number;
   search(req: WebSearchRequest): Promise<WebSearchResult>;
+}
+
+// ============ 抓取 ============
+
+export interface WebFetchRequest {
+  url: string;
+  timeoutMs?: number;
+  /** 返回正文的最大字符数，默认 20000 */
+  maxChars?: number;
+}
+
+export interface WebFetchResult {
+  /** 请求的原始 URL */
+  url: string;
+  /** 跟随重定向后的最终 URL */
+  finalUrl: string;
+  status: number;
+  contentType: string;
+  title?: string;
+  content: string;
+  /** 是否因为长度限制被截断 */
+  truncated?: boolean;
+  /** 实际下载字节数 */
+  bytes?: number;
+}
+
+export interface WebFetchProvider {
+  readonly id: string;
+  fetch(req: WebFetchRequest): Promise<WebFetchResult>;
 }

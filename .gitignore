@@ -1,3 +1,11 @@
 node_modules/
 dist/
 .env
+.env.local
+
+# bench 运行产物（内含临时凭据/trace，别提交）
+math_trace.jsonl
+*.jsonl
+/tmp/
+*.log
+.DS_Store

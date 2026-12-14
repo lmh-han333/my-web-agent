@@ -1,95 +1,237 @@
-#!/root/autodl-tmp/nodejs/bin/node
-import fs from 'fs';
-import path from 'path';
-import axios from 'axios';
-import https from 'https';
-import { HttpsProxyAgent } from 'https-proxy-agent';
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { fetch } from 'undici';
 
-let hasExited = false;
-function writeResult(answer: string) {
-  if (hasExited) return;
-  hasExited = true;
-  const tracePath = path.join(process.cwd(), 'math_trace.jsonl');
-  try {
-    const now = Date.now();
-    const traceEntries = [
-      { seq: 0, turn: 1, time: now, role: 'user', content: 'prompt' },
-      { seq: 1, turn: 1, time: now + 10, role: 'assistant', content: answer }
-    ];
-    fs.writeFileSync(tracePath, traceEntries.map(e => JSON.stringify(e)).join('\n'), 'utf-8');
-  } catch (e) {}
-  
-  console.log('<hb_result>');
-  console.log(JSON.stringify({ answer, outputs: [], trace: tracePath }));
-  console.log('</hb_result>');
-  process.exit(0);
+import { loadConfig, redact } from './config.js';
+import { buildDispatcher, LlmClient } from './llm.js';
+import { Agent } from './agent.js';
+import { TraceRecorder } from './trace.js';
+import { createAppContext } from './context.js';
+
+/**
+ * Harness Bench 的非交互入口。
+ *
+ * 协议（见 https://bench.ainami.tech:3072/docs/agent）：
+ *   <prog> --baseurl <模型地址> --key <临时凭据> prompt "<完整提示词>"
+ * 要求：
+ *   - 模型调用必须走 HTTP_PROXY / HTTPS_PROXY（buildDispatcher 负责）
+ *   - stdout 只用一对 <hb_result> 包裹一个 JSON：{answer, outputs, trace}
+ *   - 轨迹写到本机 .jsonl，每行一个合法记录
+ *   - 凭据不能出现在输出和轨迹里
+ */
+
+interface CliArgs {
+  baseUrl: string;
+  key: string;
+  prompt: string;
 }
 
-// 全局异常捕获（这是防静默崩溃的关键）
-process.on('uncaughtException', (err) => writeResult(`未捕获异常: ${err.message}`));
-process.on('unhandledRejection', (err) => writeResult(`未处理的Promise: ${err}`));
+const SYSTEM_PROMPT = [
+  '你是一个可以联网检索、可以写文件的通用任务助手，需要在有限时间内独立完成一道题。',
+  '工作方式：',
+  '1. 先判断题目是否真的需要外部信息。简单的算术、常识、改写类问题直接回答，不要调用工具。',
+  '2. 需要最新事实、具体数据、网页内容时，调用 web_search；只有必须读某个具体页面的正文时才调用 web_fetch。',
+  '3. 检索很花时间：同一个问题最多检索 2 次，不要反复换关键词重搜；拿到能用的资料后立即作答。',
+  '4. 题目要求产出文件（如写入 answer.txt）时，必须调用 write_file，路径用相对路径，内容写完整。',
+  '5. 检索后要给出明确结论，不要只说“我搜索到了”。引用来源时在句末标注 [1][2]。',
+  '6. 最终回答只输出结论正文，不要复述工具调用过程，不要输出任何密钥。',
+].join('\n');
 
-// 50秒超时兜底
-setTimeout(() => writeResult('[超时保护] 强制退出'), 50000);
+const ATTACHMENT_EXT = /\.(txt|md|markdown|csv|tsv|json|jsonl|log|ya?ml)$/i;
 
-async function main() {
-  const args = process.argv.slice(2);
-  let baseUrl = '', key = '', prompt = '';
-  
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i].toLowerCase();
-    if (arg === '--baseurl') baseUrl = args[++i];
-    else if (arg === '--key') key = args[++i];
-    else if (arg === 'prompt') prompt = args[++i];
+let emitted = false;
+
+function emit(payload: { answer: string; outputs: Array<{ path: string; content: string }>; trace: string }): void {
+  if (emitted) return;
+  emitted = true;
+  const block = `<hb_result>\n${JSON.stringify(payload)}\n</hb_result>\n`;
+  process.stdout.write(block, () => process.exit(0));
+}
+
+function parseArgs(argv: string[]): CliArgs | { error: string } {
+  const args: CliArgs = { baseUrl: '', key: '', prompt: '' };
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    const lower = token.toLowerCase();
+
+    if (lower === '--baseurl' || lower === '--base-url') {
+      args.baseUrl = argv[++i] ?? '';
+    } else if (lower === '--key') {
+      args.key = argv[++i] ?? '';
+    } else if (lower === 'prompt') {
+      // prompt 之后的所有内容都算提示词，允许里面有空格/换行
+      args.prompt = argv.slice(i + 1).join(' ');
+      break;
+    }
   }
 
-  if (!baseUrl || !key || !prompt) {
-    writeResult('参数缺失，运行失败');
+  const missing = [
+    !args.baseUrl && '--baseurl',
+    !args.key && '--key',
+    !args.prompt && 'prompt',
+  ].filter(Boolean);
+
+  if (missing.length) return { error: `缺少参数: ${missing.join(', ')}` };
+  return args;
+}
+
+/** 模型名：环境变量 > /models 探测 > 常见默认值 */
+async function resolveModelCandidates(
+  baseUrl: string,
+  key: string,
+  dispatcher: ReturnType<typeof buildDispatcher>,
+): Promise<string[]> {
+  const fromEnv = [process.env.BENCH_MODEL, process.env.LLM_MODEL].filter((s): s is string => Boolean(s));
+  const discovered = await listModels(baseUrl, key, dispatcher);
+  const fallback = /deepseek/i.test(baseUrl)
+    ? ['deepseek-chat']
+    : ['deepseek-chat', 'bench-model', 'gpt-4o-mini'];
+
+  return [...new Set([...fromEnv, ...discovered, ...fallback])];
+}
+
+async function listModels(
+  baseUrl: string,
+  key: string,
+  dispatcher: ReturnType<typeof buildDispatcher>,
+): Promise<string[]> {
+  try {
+    const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/models`, {
+      headers: { Authorization: `Bearer ${key}` },
+      signal: AbortSignal.timeout(5_000),
+      dispatcher,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { data?: Array<{ id?: string }>; models?: Array<{ id?: string }> };
+    const list = data.data ?? data.models ?? [];
+    return list.map(m => m.id ?? '').filter(Boolean).slice(0, 3);
+  } catch {
+    return [];
+  }
+}
+
+/** 提示词里带的文本附件（md/csv/txt…）先抓下来附进上下文，图片和 PDF 跳过 */
+async function loadTextAttachments(
+  prompt: string,
+  web: { fetch: (req: { url: string; timeoutMs?: number; maxChars?: number }) => Promise<{ content: string; title?: string }> },
+  remainingMs: number,
+): Promise<Array<{ url: string; title?: string; content: string }>> {
+  const urls = [...new Set(prompt.match(/https?:\/\/[^\s)"'<>\]]+/g) ?? [])]
+    .filter(u => ATTACHMENT_EXT.test(u))
+    .slice(0, 2);
+
+  const out: Array<{ url: string; title?: string; content: string }> = [];
+  for (const url of urls) {
+    if (remainingMs < 20_000) break;
+    try {
+      const r = await web.fetch({ url, timeoutMs: 8_000, maxChars: 3_000 });
+      out.push({ url, title: r.title, content: r.content.slice(0, 3_000) });
+    } catch {
+      // 附件抓不下来就算了，不影响主流程
+    }
+  }
+  return out;
+}
+
+async function main(): Promise<void> {
+  const parsed = parseArgs(process.argv.slice(2));
+  if ('error' in parsed) {
+    process.stderr.write(`${parsed.error}\n用法: my-agent --baseurl <url> --key <key> prompt "<提示词>"\n`);
+    process.exit(2);
+  }
+
+  const { baseUrl, key, prompt } = parsed;
+  const budgetMs = Number(process.env.AGENT_BUDGET_MS ?? 100_000);
+  const deadline = Date.now() + budgetMs;
+
+  const config = loadConfig();
+  const dispatcher = buildDispatcher();
+  const trace = new TraceRecorder(path.join(process.cwd(), 'math_trace.jsonl'), [key]);
+
+  const written = new Map<string, { absPath: string; bytes: number }>();
+
+  const models = await resolveModelCandidates(baseUrl, key, dispatcher);
+  const llm = new LlmClient(
+    {
+      baseUrl,
+      apiKey: key,
+      models,
+      timeoutMs: Math.max(20_000, budgetMs - 20_000),
+      maxRetries: 1,
+    },
+    dispatcher,
+  );
+
+  const { tools, ctx } = createAppContext(config, {
+    llm,
+    hooks: {
+      onFileWrite: (rel, abs, bytes) => written.set(rel, { absPath: abs, bytes }),
+    },
+  });
+
+  const agent = new Agent({
+    llm,
+    systemPrompt: SYSTEM_PROMPT,
+    tools,
+    maxSteps: 5,
+    // 留出 30s 给「强制收尾」那一次不带工具的请求
+    deadline: deadline - 30_000,
+    trace,
+  });
+
+  trace.system(SYSTEM_PROMPT);
+
+  // 附件预处理：题目里点名了文本文件，就先用 web_fetch 抓进上下文
+  const attachments = await loadTextAttachments(prompt, ctx.web, deadline - Date.now() - 30_000);
+  for (const att of attachments) {
+    trace.context(`附件 ${att.url}${att.title ? `（${att.title}）` : ''}\n${att.content}`, att.url);
+  }
+
+  const userInput = attachments.length
+    ? `${prompt}\n\n以下是题目附件的正文（已自动抓取）：\n${attachments
+        .map((a, i) => `--- 附件 ${i + 1}: ${a.url} ---\n${a.content}`)
+        .join('\n\n')}`
+    : prompt;
+
+  let answer = '';
+  try {
+    const result = await agent.run(userInput);
+    answer = result.answer;
+  } catch (e) {
+    trace.assistant(`执行失败: ${(e as Error).message}`);
+    process.stderr.write(`执行失败: ${(e as Error).message}\n`);
+    emit({
+      answer: redact(`执行失败：${(e as Error).message}`, [key]),
+      outputs: [],
+      trace: trace.close(),
+    });
     return;
   }
 
-  const url = `${baseUrl.replace(/\/$/, '')}/chat/completions`;
-  const proxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy;
-  const caPath = process.env.NODE_EXTRA_CA_CERTS;
+  const outputs = [...written.entries()].map(([rel, info]) => ({
+    path: rel,
+    content: describeFile(info.absPath, info.bytes),
+  }));
 
-  let ca = undefined;
-  if (caPath && fs.existsSync(caPath)) {
-    ca = fs.readFileSync(caPath);
-  }
+  trace.close();
 
-  const debugMsg = `[Proxy: ${proxyUrl || 'None'}] [CA: ${ca ? 'Yes' : 'No'}] `;
+  const finalAnswer = redact(answer || '（模型没有返回内容）', [key]);
+  emit({ answer: finalAnswer, outputs, trace: trace.filePath });
+}
 
+/** 给 bench 的产物简介：不要贴全文，只要一句说明 */
+function describeFile(absPath: string, bytes: number): string {
   try {
-    const agentOptions: any = { rejectUnauthorized: false }; // 强制忽略证书校验，防止沙箱证书问题
-    if (ca) agentOptions.ca = ca;
-
-    const agent = proxyUrl 
-      ? new HttpsProxyAgent(proxyUrl, agentOptions) 
-      : new https.Agent(agentOptions);
-
-    const res = await axios.post(url, {
-      model: baseUrl.includes('deepseek.com') ? 'deepseek-chat' : 'bench-model',
-      messages: [{ role: 'user', content: prompt }],
-      stream: false
-    }, {
-      headers: {
-        'Authorization': `Bearer ${key}`,
-        'Content-Type': 'application/json'
-      },
-      httpsAgent: agent,
-      proxy: false,
-      timeout: 15000 // 15秒超时，防止平台等太久
-    });
-
-    const content = res.data?.choices?.[0]?.message?.content;
-    writeResult(content || `${debugMsg} | 请求成功但无内容`);
-  } catch (err: any) {
-    let errDetail = err.message;
-    if (err.response) {
-      errDetail = `HTTP ${err.response.status}: ${JSON.stringify(err.response.data)}`;
-    }
-    writeResult(`${debugMsg} | 请求失败: ${errDetail}`);
+    const head = fs.readFileSync(absPath, 'utf-8').slice(0, 200).replace(/\s+/g, ' ').trim();
+    return `${bytes} 字节，内容开头：${head || '(空文件)'}`;
+  } catch {
+    return `${bytes} 字节`;
   }
 }
 
-main();
+main().catch(err => {
+  process.stderr.write(`未捕获异常: ${(err as Error)?.stack ?? err}\n`);
+  process.exit(1);
+});

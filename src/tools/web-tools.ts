@@ -1,81 +1,135 @@
+import type { AgentTool } from '../agent.js';
 import type { WebService } from '../web/service.js';
-import fs from 'fs';
-import path from 'path';
+import type { WebSearchItem } from '../web/types.js';
 
-export function buildWebTools() {
-  return [
-    {
-      type: 'function' as const,
+export interface WebSearchToolOptions {
+  defaultMaxResults?: number;
+  /** 单次工具返回给模型的最大字符数，防止上下文爆炸 */
+  maxChars?: number;
+}
+
+/**
+ * web_search：一次检索，多个后端并发融合。
+ * 返回给模型的内容里显式标注了「来源后端」，方便模型判断信息是否被交叉印证。
+ */
+export function createWebSearchTool(web: WebService, opts: WebSearchToolOptions = {}): AgentTool {
+  const maxResults = opts.defaultMaxResults ?? 5;
+  const maxChars = opts.maxChars ?? 5000;
+
+  return {
+    spec: {
+      type: 'function',
       function: {
-        name: 'web-search',
-        description: '搜索网页。返回标题、URL 和摘要。',
+        name: 'web_search',
+        description:
+          '联网搜索。会在 DeepSeek 检索 / Bing / 360 多个后端之间并发查询并融合去重，返回标题、URL、摘要和命中的后端。',
         parameters: {
           type: 'object',
           properties: {
-            query: { type: 'string', description: '搜索词' },
+            query: { type: 'string', description: '搜索关键词，尽量具体' },
+            max_results: { type: 'number', description: `返回条数，默认 ${maxResults}，上限 10` },
           },
           required: ['query'],
         },
       },
     },
-    {
-      type: 'function' as const,
+
+    async run(args) {
+      const query = String(args.query ?? '').trim();
+      if (!query) return 'web_search 失败：query 不能为空';
+
+      const limit = clamp(Number(args.max_results ?? maxResults), 1, 10);
+      const started = Date.now();
+      const result = await web.search({ query, maxResults: limit });
+      const tookMs = Date.now() - started;
+
+      if (result.results.length === 0) {
+        return `检索「${query}」没有命中任何结果。${result.errors?.length ? `\n后端错误:\n${result.errors.join('\n')}` : ''}`;
+      }
+
+      const lines: string[] = [
+        `检索「${query}」命中 ${result.results.length} 条（融合后端: ${result.providerId}，耗时 ${tookMs}ms）`,
+      ];
+
+      result.results.forEach((item, i) => {
+        lines.push('', formatItem(item, i + 1));
+      });
+
+      if (result.errors?.length) {
+        lines.push('', `部分后端降级: ${result.errors.join('；')}`);
+      }
+
+      return truncate(lines.join('\n'), maxChars);
+    },
+  };
+}
+
+/** web_fetch：抓正文。返回纯文本，标注最终 URL（跟过重定向）与是否被截断 */
+export function createWebFetchTool(web: WebService, opts: { maxChars?: number } = {}): AgentTool {
+  const returnCap = opts.maxChars ?? 6000;
+
+  return {
+    spec: {
+      type: 'function',
       function: {
-        name: 'web-fetch',
-        description: '抓取指定 URL 的网页内容，返回纯文本。',
+        name: 'web_fetch',
+        description: '抓取指定 URL 的网页并转成纯文本（自动识别 gbk/utf-8 编码、跟随重定向、去掉脚本样式）。',
         parameters: {
           type: 'object',
           properties: {
-            url: { type: 'string', description: '完整 URL' },
+            url: { type: 'string', description: '完整 URL，必须以 http:// 或 https:// 开头' },
+            max_chars: { type: 'number', description: '返回正文的最大字符数，默认 6000' },
           },
           required: ['url'],
         },
       },
     },
-    {
-      type: 'function' as const,
-      function: {
-        name: 'write_file',
-        description: '将指定内容写入本地文件。',
-        parameters: {
-          type: 'object',
-          properties: {
-            path: { type: 'string', description: '文件路径，例如 answer.txt' },
-            content: { type: 'string', description: '要写入的文件内容' },
-          },
-          required: ['path', 'content'],
-        },
-      },
+
+    async run(args) {
+      const url = String(args.url ?? '').trim();
+      if (!url) return 'web_fetch 失败：url 不能为空';
+
+      const want = clamp(Number(args.max_chars ?? returnCap), 500, 20000);
+      const r = await web.fetch({ url, maxChars: want, timeoutMs: 10_000 });
+
+      const header = [
+        `URL: ${r.finalUrl}${r.finalUrl !== url ? `（原始: ${url}）` : ''}`,
+        r.title ? `标题: ${r.title}` : '',
+        `状态: HTTP ${r.status} | 类型: ${r.contentType || '未知'} | 抓取 ${r.bytes ?? 0} 字节`,
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      return `${header}\n\n${r.content}${r.truncated ? '\n\n（内容过长，已截断）' : ''}`;
     },
-  ];
+  };
 }
 
-export async function executeWebTool(web: WebService, name: string, args: any): Promise<string> {
-  if (name === 'web-search') {
-    const r = await web.search({ query: args.query, maxResults: 3 });
-    return r.results
-      .map((item: any, i: number) => `[${i + 1}] ${item.title}\n链接: ${item.url}\n摘要: ${item.summary}`)
-      .join('\n\n');
-  }
+function formatItem(item: WebSearchItem, index: number): string {
+  const meta = [
+    item.sources?.length ? `来源: ${item.sources.join(' + ')}` : '',
+    item.authority != null ? `权威度: ${item.authority}/5` : '',
+    item.date ? `时间: ${item.date.slice(0, 10)}` : '',
+    item.siteName ? `站点: ${item.siteName}` : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
 
-  if (name === 'web-fetch') {
-    const r = await web.fetch({ url: args.url });
-    return r.content.slice(0, 4000);
-  }
+  return [
+    `[${index}] ${item.title}`,
+    `    URL: ${item.url}`,
+    meta ? `    ${meta}` : '',
+    `    摘要: ${item.summary.replace(/\s+/g, ' ').slice(0, 400)}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
 
-  if (name === 'write_file') {
-    try {
-      // 确保目录存在
-      const dir = path.dirname(args.path);
-      if (dir && dir !== '.') {
-        fs.mkdirSync(dir, { recursive: true });
-      }
-      fs.writeFileSync(args.path, args.content, 'utf-8');
-      return `文件写入成功: ${args.path}`;
-    } catch (e) {
-      return `文件写入失败: ${(e as Error).message}`;
-    }
-  }
+function clamp(n: number, lo: number, hi: number): number {
+  if (!Number.isFinite(n)) return lo;
+  return Math.min(Math.max(n, lo), hi);
+}
 
-  throw new Error(`未知的工具: ${name}`);
+function truncate(text: string, max: number): string {
+  return text.length > max ? text.slice(0, max) + '\n…（结果过长，已截断）' : text;
 }

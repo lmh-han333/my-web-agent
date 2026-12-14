@@ -1,16 +1,27 @@
 {
   "name": "my-web-agent",
-  "version": "1.0.0",
-  "main": "index.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "dev": "tsx src/index.ts",
-    "bench": "tsx src/cli.ts"
+  "version": "1.1.0",
+  "description": "DSH 风格的最小联网调研 Agent：多后端搜索融合 + 网页抓取 + 命令行聊天 + Harness Bench 接入",
+  "main": "dist/my-agent.cjs",
+  "bin": {
+    "my-agent": "dist/my-agent.cjs"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "description": "",
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "chat": "tsx src/index.ts",
+    "cli": "tsx src/cli.ts",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test tests/*.test.ts"
+  },
+  "keywords": [
+    "agent",
+    "llm",
+    "web-search",
+    "tool-calling",
+    "typescript"
+  ],
+  "license": "MIT",
   "devDependencies": {
     "@types/node": "^26.6.11",
     "esbuild": "^0.28.2",
@@ -19,9 +30,7 @@
   },
   "dependencies": {
     "@inquirer/core": "^12.1.1",
-    "axios": "^1.22.0",
     "dotenv": "^18.0.10",
-    "https-proxy-agent": "^9.1.0",
     "marked": "^18.4.0",
     "marked-terminal": "^7.3.1",
     "undici": "^6.0.0"
