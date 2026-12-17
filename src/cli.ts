@@ -106,6 +106,15 @@ const SYSTEM_PROMPT = [
   '22. 题目要的字段（更新时间、更新时间日志、备注）可能在长页面靠后的区块里：',
   '    web_fetch 返回「…（中间省略 N 字）…」时，说明页面被截断了，别断言"页面上没有"，',
   '    改用更大的 max_chars 重抓同一地址再找一遍。',
+  '23. 要顺着列表翻页时，先用 web_fetch 的 links=true 拿到这个页面上的链接，',
+  '    再顺着站点自己的「下一页 / 尾页 / 更多」地址走；不要凭感觉猜 list22.htm、page/7 这类序号地址，',
+  '    抓回空页就是白烧时间。连续两页都没有条目，说明已翻过目标区间或分页不在这个栏目，立即停止翻页作答。',
+  '24. 抓回的正文末尾有「【可跟进的链接】」时，说明页面只是节选：题目要的历史记录/更新日期/完整明细',
+  '    多半在后面那个「完整日志 / 全部记录 / See full log」页里，先跟进它再作答，',
+  '    不要因为当前页只显示最近几条就说"页面没有该信息"。日期可能写成 "5 Sep 2009" 或 dd/mm/yyyy，',
+  '    读到后统一换算成 YYYY-MM-DD 再答。',
+  '25. 问「某项变更/某条记录的更新日期」时，要在日志里定位**描述这项变更的那一行**（那一行会提到题面里的',
+  '    编号、代码或内容），用那一行自己的日期；日志最新一条的时间通常不是答案，别拿"最近一次更新"顶替。',
   '答案控制在 200 字以内：一句结论 + 两三句依据即可。',
 ].join('\n');
 
@@ -186,7 +195,7 @@ async function listModels(
 /** 提示词里带的文本附件（md/csv/txt…）先抓下来附进上下文；图片不预加载，交给模型自己抓 */
 async function loadTextAttachments(
   prompt: string,
-  web: { fetch: (req: { url: string; timeoutMs?: number; maxChars?: number }) => Promise<{ content: string; title?: string }> },
+  web: { fetch: (req: { url: string; timeoutMs?: number; maxChars?: number; links?: boolean }) => Promise<{ content: string; title?: string }> },
   remainingMs: number,
 ): Promise<Array<{ url: string; title?: string; content: string }>> {
   const urls = [...new Set(prompt.match(/https?:\/\/[^\s)"'<>\]]+/g) ?? [])]

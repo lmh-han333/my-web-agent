@@ -117,12 +117,40 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
         status: res.status,
         contentType,
         title,
-        content: truncated ? withTail(text, maxChars) : text,
+        content: withFollowUps(isHtml ? raw : '', finalUrl, truncated ? withTail(text, maxChars) : text),
         truncated,
         bytes: buf.byteLength,
       };
     },
   };
+}
+
+/**
+ * 详情页常常只显示「最近的几条」，完整历史挂在「完整日志 / 更多 / See full log / Download」这类链接后面，
+ * 而纯文本化把链接全丢了 —— 于是模型只能看到零星几条，误以为"页面上只有这些"。
+ * 实测（bench 复盘）：Dove's Guide 的塔页只列最近几年的变更，题目要的那条 2009 年的改动
+ * 在 `See full public log` 指向的 updates.php 里，模型没跟进链接，最后答"抓取受限、无法取得"。
+ * 所以这里把「像入口的链接」挑出来附在正文末尾，只挑少量，避免变成导航链接大全。
+ */
+const FOLLOW_UP_HINT = /(完整|全部|所有|更多|全文|详情|明细|历史|日志|记录|下载|more|all|full|log|history|detail|download|see)/i;
+
+function withFollowUps(html: string, base: string, body: string): string {
+  if (!html) return body;
+  let links: Array<{ text: string; url: string }>;
+  try {
+    links = extractLinks(html, base, 120);
+  } catch {
+    return body;
+  }
+  const picked = links
+    .filter(l => l.text && l.url !== base && FOLLOW_UP_HINT.test(l.text))
+    .slice(0, 5);
+  if (!picked.length) return body;
+  return (
+    body +
+    '\n\n【可跟进的链接】页面正文可能只是节选，完整记录/明细常挂在这些入口后面：\n' +
+    picked.map((l, i) => `${i + 1}. ${l.text} → ${l.url}`).join('\n')
+  );
 }
 
 /**

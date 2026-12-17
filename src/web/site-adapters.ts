@@ -75,7 +75,17 @@ export function renderZhihuMember(member: Record<string, unknown>, opts: { apiUr
     `知乎用户「${name}」${token ? `（url_token: ${token}）` : ''} 的公开计数`,
     '来源：知乎公开接口 api/v4/members（页面正文被反爬拦截时改走这里，数值与主页显示的计数同源）',
   ];
-  if (headline) lines.push(`简介：${headline.slice(0, 120)}`);
+  if (headline) {
+    // 标题措辞要小心：知乎的 headline 是用户自填的「一句话介绍」，不是平台认证的职业；
+    // 上一轮 bench 里模型把简介里的"军事爱好者"当成职业答案，就是这里没标清楚。
+    lines.push(`一句话介绍（用户自填，不等于平台认证的职业）：${headline.slice(0, 120)}`);
+  }
+  if (typeof member.ip_info === 'string' && member.ip_info.trim()) {
+    lines.push(`IP 属地（平台显示）：${member.ip_info.trim()}`);
+  }
+  if (typeof member.gender === 'number' && member.gender > 0) {
+    lines.push(`性别（平台显示）：${member.gender === 1 ? '男' : '女'}`);
+  }
   lines.push('');
 
   let rendered = 0;
