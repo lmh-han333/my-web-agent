@@ -26,6 +26,11 @@ export interface AgentOptions {
    * 模型会把时间全花在抓取上，最后连一句结论都产不出来，交白卷。
    */
   toolDeadline?: number;
+  /**
+   * 硬上限（epoch ms）：慢工具的时间补偿不能越过它。
+   * OCR 这类本机 CPU 活的耗时和网络无关，不该从「模型写答案」的时间里扣。
+   */
+  hardDeadline?: number;
   trace?: TraceRecorder;
   hooks?: AgentHooks;
   signal?: AbortSignal;
@@ -50,6 +55,7 @@ export class Agent {
   private maxSteps: number;
   private deadline?: number;
   private toolDeadline?: number;
+  private hardDeadline?: number;
   /** 目前手上最像答案的一段文本，看门狗兜底时用它，避免交出「未能给出结论」 */
   private bestCandidate = '';
   /** 本题已经真实执行过的工具调用次数，用来保证至少有一次 */
@@ -65,6 +71,7 @@ export class Agent {
     this.maxSteps = opts.maxSteps ?? 4;
     this.deadline = opts.deadline;
     this.toolDeadline = opts.toolDeadline;
+    this.hardDeadline = opts.hardDeadline;
     this.trace = opts.trace;
     this.hooks = opts.hooks ?? {};
     this.signal = opts.signal;
@@ -159,6 +166,10 @@ export class Agent {
         this.trace?.tool(name, args, result, startedAt, Date.now());
         this.hooks.onToolEnd?.(name, result, ms);
         this.toolCallCount++;
+
+        // 慢工具时间补偿：一次工具调用超过 4s 的部分还给模型（封顶到 hardDeadline）。
+        // 典型场景是图片 OCR——本机 CPU 慢，一次 17s，原来直接把作答时间吃光了。
+        if (ms > 4_000) this.extendDeadline(ms - 4_000);
 
         this.messages.push({
           role: 'tool',
@@ -375,6 +386,18 @@ export class Agent {
 
   private isExpired(): boolean {
     return this.deadline != null && Date.now() >= this.deadline;
+  }
+
+  /** 把慢工具耗时补回给模型，但绝不越过 hardDeadline */
+  private extendDeadline(extraMs: number): void {
+    const cap = this.hardDeadline;
+    if (this.deadline != null) {
+      this.deadline = cap != null ? Math.min(this.deadline + extraMs, cap) : this.deadline + extraMs;
+    }
+    if (this.toolDeadline != null) {
+      this.toolDeadline =
+        cap != null ? Math.min(this.toolDeadline + extraMs, cap) : this.toolDeadline + extraMs;
+    }
   }
 
   /** 检索阶段是否已经结束（结束后不再发任何带工具的请求） */

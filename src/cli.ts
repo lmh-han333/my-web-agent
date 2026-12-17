@@ -95,6 +95,11 @@ const SYSTEM_PROMPT = [
   '    不要用真实出生年月或户籍资料反推——资料页上的年龄常与真实年龄不一致，按真实年龄答会判错。',
   '    主页抓不到（要登录 / JS 动态加载）时，先找搜索结果里被转述的主页字段（形如"29岁""湖南长沙"），',
   '    照抄那个值；连转述都没有才按公开资料推算并注明是推算值，不要写"无法确认"。',
+  '20. 题目要的榜单/图表若只以图片呈现（正文里没有条目文字），对这些图片地址再调用一次 web_fetch，',
+  '    它会返回「图片文字识别结果」，从里面逐条读出名次和名称再作答；',
+  '    识别结果可能有错字或串行，按上下文还原成最接近的真实名称，不要因为识别质量差就放弃。',
+  '    本地 OCR 一张大图要十几秒：提示「OCR 未读完」时同一地址最多再抓一次，',
+  '    提示「未识别出文字」或「OCR 时间已用完」就别再抓图，改用文字来源作答。',
   '答案控制在 200 字以内：一句结论 + 两三句依据即可。',
 ].join('\n');
 
@@ -172,7 +177,7 @@ async function listModels(
   }
 }
 
-/** 提示词里带的文本附件（md/csv/txt…）先抓下来附进上下文，图片和 PDF 跳过 */
+/** 提示词里带的文本附件（md/csv/txt…）先抓下来附进上下文；图片不预加载，交给模型自己抓 */
 async function loadTextAttachments(
   prompt: string,
   web: { fetch: (req: { url: string; timeoutMs?: number; maxChars?: number }) => Promise<{ content: string; title?: string }> },
@@ -213,6 +218,9 @@ async function main(): Promise<void> {
   // 收尾时已无余量，最后交的是「未能给出结论」——白丢一分。
   // 检索段从 60% 收到 50%：复跑时出现过「52.8s 交占位符」，说明收尾请求被看门狗截断了。
   const toolDeadline = startedAt + Math.round(budgetMs * 0.5);
+  // 硬上限：慢工具（主要是图片 OCR，本机 CPU 一次要 10~17s）可以给模型补时间，
+  // 但整题不超过 budget + 13s，避免踩到平台的单题时限。
+  const hardDeadline = startedAt + budgetMs + 13_000;
 
   const config = loadConfig();
   const dispatcher = buildDispatcher();
@@ -236,7 +244,7 @@ async function main(): Promise<void> {
       })),
       trace: trace.filePath,
     });
-  }, Math.max(5_000, budgetMs - 3_000));
+  }, Math.max(5_000, hardDeadline - startedAt - 2_000));
   watchdog.unref?.();
 
   const models = await resolveModelCandidates(baseUrl, key, dispatcher);
@@ -268,6 +276,7 @@ async function main(): Promise<void> {
     // 保证在看门狗（budget-3s）之前一定能把结论交出去
     deadline: deadline - 18_000,
     toolDeadline,
+    hardDeadline,
     trace,
   });
   peekAnswer = () => agent.peekAnswer();

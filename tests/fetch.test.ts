@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { createHttpFetchProvider } from '../src/web/providers/http-fetch.js';
+import { createHttpFetchProvider, describeOcr } from '../src/web/providers/http-fetch.js';
 
 /** 本地起一个 http 服务，覆盖 utf-8 / gbk / 二进制 / 重定向 四种情况 */
 async function startServer(): Promise<{ base: string; close: () => Promise<void> }> {
@@ -28,6 +28,13 @@ async function startServer(): Promise<{ base: string; close: () => Promise<void>
     if (url.startsWith('/binary')) {
       res.writeHead(200, { 'Content-Type': 'image/png' });
       res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      return;
+    }
+
+    if (url.startsWith('/blob')) {
+      // 非图片的二进制：PDF、压缩包之类，没有可读文本也没有可识别文字
+      res.writeHead(200, { 'Content-Type': 'application/pdf' });
+      res.end(Buffer.from([0x25, 0x50, 0x44, 0x46]));
       return;
     }
 
@@ -68,11 +75,46 @@ test('http-fetch：按 gbk 正确解码中文', async t => {
   assert.equal(r.content.trim(), '中文');
 });
 
-test('http-fetch：二进制内容直接跳过', async t => {
+test('http-fetch：图片走 OCR，识别不出文字时明确说明而不是塞二进制', async t => {
   const srv = await startServer();
   t.after(() => srv.close());
 
+  // 4 字节的假 PNG：OCR 读不出内容，但必须告诉模型"这是图片、没读出字"，
+  // 不能把二进制当正文，也不能让模型以为页面是空的
   const r = await createHttpFetchProvider().fetch({ url: `${srv.base}/binary` });
+  assert.match(r.content, /图片/);
+  assert.equal(r.bytes, 4);
+});
+
+test('http-fetch：OCR 的四种结局给出可区分的提示', () => {
+  const base = (status: 'ok' | 'empty' | 'timeout' | 'budget' | 'unavailable', text = '', elapsedMs = 0) =>
+    describeOcr({ status, text, elapsedMs, cached: false }, 1024, 'image/png');
+
+  // 识别成功：给出正文，并提醒形近字/数字容易错
+  const ok = base('ok', '1 张三 999\n2 李四 888');
+  assert.match(ok, /图片文字识别结果/);
+  assert.match(ok, /张三/);
+  assert.match(ok, /认错/);
+
+  // 超时和「读不出字」必须是两句不同的话：前者值得重抓一次，后者再抓也没用
+  const timeout = base('timeout', '', 30_000);
+  assert.match(timeout, /OCR 未在 30s 内读完/);
+  assert.match(timeout, /最多再试一次/);
+
+  const empty = base('empty');
+  assert.match(empty, /未识别出文字/);
+  assert.doesNotMatch(empty, /再试一次/);
+
+  // 预算是整题的，耗尽后明确要求改用文字来源
+  assert.match(base('budget'), /OCR 时间已用完/);
+  assert.match(base('unavailable'), /未启用 OCR/);
+});
+
+test('http-fetch：非图片二进制直接跳过', async t => {
+  const srv = await startServer();
+  t.after(() => srv.close());
+
+  const r = await createHttpFetchProvider().fetch({ url: `${srv.base}/blob` });
   assert.match(r.content, /非文本内容/);
   assert.equal(r.bytes, 0);
 });

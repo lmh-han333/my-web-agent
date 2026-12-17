@@ -30,12 +30,19 @@ export function stripTags(html: string): string {
   return decodeEntities(html.replace(/<[^>]*>/g, ' ')).replace(/\s+/g, ' ').trim();
 }
 
-/** 把整页 HTML 变成可读纯文本：按块级标签断行，去掉脚本样式与常见噪音区块 */
-export function htmlToText(html: string): string {
+/**
+ * 把整页 HTML 变成可读纯文本：按块级标签断行，去掉脚本样式与常见噪音区块。
+ *
+ * base 传入页面最终 URL 时，<img> 会保留成「[图片: 绝对地址]」标记——
+ * 榜单、图表类题目的答案常常只画在图片里，纯文本丢图等于丢答案。
+ */
+export function htmlToText(html: string, base?: string): string {
   let text = html
     .replace(/<!--[\s\S]*?-->/g, ' ')
     .replace(/<(script|style|noscript|svg|canvas|iframe|template)[\s\S]*?<\/\1>/gi, ' ')
     .replace(/<(nav|header|footer|aside|form)[\s\S]*?<\/\1>/gi, ' ');
+
+  text = text.replace(/<img\b[^>]*>/gi, tag => imageMarker(tag, base) ?? ' ');
 
   text = text
     .replace(/<br\s*\/?>/gi, '\n')
@@ -50,6 +57,30 @@ export function htmlToText(html: string): string {
     .replace(/ *\n */g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+/**
+ * 从 <img> 标签生成一个纯文本标记。
+ *
+ * 懒加载站点的真实地址常藏在 data-src / data-original 里，src 反而是占位图，
+ * 所以按「常见懒加载属性优先」的顺序找地址。
+ */
+function imageMarker(tag: string, base?: string): string | undefined {
+  const attr = (name: string) => new RegExp(`${name}\\s*=\\s*["']([^"']+)["']`, 'i').exec(tag)?.[1]?.trim();
+
+  const raw =
+    attr('data-src') ??
+    attr('data-original') ??
+    attr('data-lazy-src') ??
+    attr('data-actualsrc') ??
+    attr('src');
+  if (!raw) return undefined;
+
+  const resolved = /^https?:\/\//i.test(raw) ? raw : base ? resolveUrl(raw, base) : undefined;
+  if (!resolved) return undefined;
+
+  const alt = attr('alt');
+  return `\n[图片: ${resolved}${alt ? ` 说明:${alt}` : ''}]\n`;
 }
 
 export function extractTitle(html: string): string | undefined {

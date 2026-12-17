@@ -91,7 +91,10 @@ export function createWebFetchTool(web: WebService, opts: { maxChars?: number } 
       type: 'function',
       function: {
         name: 'web_fetch',
-        description: '抓取指定 URL 的网页并转成纯文本（自动识别 gbk/utf-8 编码、跟随重定向、去掉脚本样式）。',
+        description:
+          '抓取指定 URL 并转成纯文本（自动识别 gbk/utf-8 编码、跟随重定向、去掉脚本样式）。' +
+          '若 URL 本身就是图片，会自动做本地 OCR 返回识别出的文字；' +
+          '页面里出现的图片会以「[图片: 地址]」标注，需要图中的榜单/图表内容时再对这些地址调用一次 web_fetch。',
         parameters: {
           type: 'object',
           properties: {
@@ -122,7 +125,15 @@ export function createWebFetchTool(web: WebService, opts: { maxChars?: number } 
         ? `${r.content}${r.truncated ? '\n\n（内容过长，已截断）' : ''}`
         : '（这个页面没有可提取的正文：可能是 JS 渲染、需要登录或被反爬拦截。换一个来源，或直接用搜索摘要作答。）';
 
-      return `${header}\n\n${body}`;
+      // 页面里的图常常就是榜单/图表本体，正文里一个字都没有——直接把"下一步该抓哪张图"点出来
+      const images = [...body.matchAll(/\[图片: (\S+?)(?:\s+说明:[^\]]*)?\]/g)].map(m => m[1]);
+      const imageHint = images.length
+        ? `\n\n（本页有 ${images.length} 张图，含榜单/图表时对其中的地址再调用一次 web_fetch 即可得到图内文字：${images
+            .slice(0, 3)
+            .join(' ')}）`
+        : '';
+
+      return `${header}\n\n${body}${imageHint}`;
     },
   };
 }

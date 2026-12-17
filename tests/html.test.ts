@@ -20,6 +20,24 @@ test('stripTags 只保留文字', () => {
   assert.equal(stripTags('<b>你好</b> <i>世界</i>'), '你好 世界');
 });
 
+test('htmlToText 把图片保留成可抓地址（懒加载属性优先）', () => {
+  const html = `
+    <p>本期榜单如下：</p>
+    <img src="/static/placeholder.gif" data-src="/uploads/rank-11.png" alt="11月榜单">
+    <img src="https://cdn.example.com/a.jpg">
+    <img>
+  `;
+  const text = htmlToText(html, 'https://example.com/post/1');
+
+  // 懒加载站点的 src 是占位图，真地址在 data-src —— 必须取 data-src
+  assert.match(text, /\[图片: https:\/\/example\.com\/uploads\/rank-11\.png 说明:11月榜单\]/);
+  assert.match(text, /\[图片: https:\/\/cdn\.example\.com\/a\.jpg\]/);
+  assert.doesNotMatch(text, /placeholder\.gif/, '占位图地址不应出现');
+
+  // 没给 base 时相对地址无法解析，就干脆不产出标记，不能产出半截路径
+  assert.doesNotMatch(htmlToText('<img src="/a.png">'), /\[图片:/);
+});
+
 test('htmlToText 去掉脚本样式并按块级标签断行', () => {
   const html = `
     <html><head><title>T</title><style>.a{color:red}</style></head>

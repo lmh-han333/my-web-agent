@@ -1,17 +1,23 @@
 import { fetch } from 'undici';
 import type { WebFetchProvider, WebFetchRequest, WebFetchResult } from '../types.js';
 import { decodeBody, detectCharset, extractTitle, htmlToText } from '../html.js';
+import { ocrImageWithStatus, type OcrResult } from '../ocr.js';
 
 const DEFAULT_UA = 'Mozilla/5.0 (compatible; my-web-agent/1.0; +https://github.com/lmh-han333/my-web-agent)';
 const DEFAULT_MAX_BYTES = 2_000_000;
+/** 图片要整份下下来才能识别，单独放宽上限（超过这个体积的图基本不是榜单/图表） */
+const MAX_IMAGE_BYTES = 8_000_000;
 
 /** 只处理文本类内容，二进制直接跳过，避免把图片字节塞进上下文 */
 const TEXTUAL = /^(text\/|application\/(json|xml|xhtml\+xml|rss\+xml|atom\+xml|javascript|ecmascript|x-ndjson))/i;
+const IMAGE = /^image\//i;
 
 export interface HttpFetchOptions {
   timeoutMs?: number;
   maxBytes?: number;
   userAgent?: string;
+  /** 图片 OCR 的时间上限。OCR 是本机 CPU 活，和网络抓取的时间没关系，单独给 */
+  ocrTimeoutMs?: number;
 }
 
 /**
@@ -22,6 +28,7 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
   const timeoutMs = opts.timeoutMs ?? 15_000;
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
   const userAgent = opts.userAgent ?? DEFAULT_UA;
+  const ocrTimeoutMs = opts.ocrTimeoutMs ?? 24_000;
 
   return {
     id: 'http-fetch',
@@ -46,7 +53,22 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
         throw new Error(`HTTP ${res.status} ${res.statusText} @ ${finalUrl}`);
       }
 
-      // 二进制内容：不下载正文，直接告诉模型这里没有可读文本
+      // 图片：不转文本，改走本地 OCR。榜单/图表类题目答案常常只画在图上。
+      if (IMAGE.test(contentType)) {
+        const img = await readCapped(res, MAX_IMAGE_BYTES);
+        const ocr = await ocrImageWithStatus(img, { timeoutMs: ocrTimeoutMs });
+        return {
+          url: req.url,
+          finalUrl,
+          status: res.status,
+          contentType,
+          content: describeOcr(ocr, img.byteLength, contentType),
+          truncated: false,
+          bytes: img.byteLength,
+        };
+      }
+
+      // 其他二进制内容：不下载正文，直接告诉模型这里没有可读文本
       if (contentType && !TEXTUAL.test(contentType)) {
         return {
           url: req.url,
@@ -66,7 +88,8 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
 
       const isHtml = /html|xml/i.test(contentType) || /^\s*<(?:!doctype|html)/i.test(raw.slice(0, 200));
       const title = isHtml ? extractTitle(raw) : undefined;
-      const text = isHtml ? htmlToText(raw) : raw.trim();
+      // 传 base：HTML 里的图片要保留成可抓地址（榜单/图表答案常在图里）
+      const text = isHtml ? htmlToText(raw, finalUrl) : raw.trim();
 
       const truncated = text.length > maxChars;
       return {
@@ -81,6 +104,44 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
       };
     },
   };
+}
+
+/**
+ * 把 OCR 的四种结局翻成模型能据以行动的话。
+ *
+ * 关键是别让「超时」和「看出来是纯图」混成一句「没识别出文字」——前者再抓一次就能出结果，
+ * 后者再抓一百次也没用。这条提示直接决定模型会不会把剩余时间浪费在同一个地址上。
+ */
+export function describeOcr(ocr: OcrResult, bytes: number, contentType: string): string {
+  const head = `content-type: ${contentType}，${bytes} 字节`;
+
+  if (ocr.status === 'ok') {
+    return (
+      `『图片文字识别结果』（本地 OCR，${head}）\n${ocr.text}\n\n` +
+      '（OCR 是逐字比对，形近字、数字和小写字母最容易认错，请结合题目上下文还原后再作答）'
+    );
+  }
+
+  if (ocr.status === 'timeout') {
+    return (
+      `[图片，OCR 未在 ${Math.round(ocr.elapsedMs / 1000)}s 内读完] ${head}` +
+      '（tesseract 跑完才吐结果，超时就是零输出；大图重抓一次通常能出结果，' +
+      '但整题时间有限，最多再试一次，之后就改用文字来源作答）'
+    );
+  }
+
+  if (ocr.status === 'budget') {
+    return `[图片，本次运行的 OCR 时间已用完] ${head}（不要再对图片做识别，改用文字来源作答）`;
+  }
+
+  if (ocr.status === 'unavailable') {
+    return `[图片，本机未启用 OCR] ${head}（按题目里的文字描述作答）`;
+  }
+
+  return (
+    `[图片，未识别出文字] ${head}` +
+    '（可能是纯图形/照片，或版面太稀疏：换一张图，或改用其它来源的文字描述）'
+  );
 }
 
 function parseHttpUrl(raw: string): string {
