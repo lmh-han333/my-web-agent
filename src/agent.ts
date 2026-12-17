@@ -147,9 +147,10 @@ export class Agent {
       }
 
       // 工具窗口过了，但手上还没有任何可用结论：这时把工具收走只会逼出「计划稿」，
-      // 所以只要还剩 8s 以上就再放行这一次调用（有结论时按原计划收工具，把时间留给写答案）。
+      // 所以只要还剩 14s 以上就再放行这一次调用（有结论时按原计划收工具，把时间留给写答案）。
+      // 14s 的门槛是实测出来的：只留 8s 时，一次慢工具能把收尾时间吃干，最后交「（达到最大轮数）」。
       if (!allowTools) {
-        const slack = this.deadline == null || this.deadline - Date.now() > 8_000;
+        const slack = this.deadline == null || this.deadline - Date.now() > 14_000;
         if (this.bestCandidate || !slack) break;
       }
 
@@ -201,7 +202,7 @@ export class Agent {
     step: number,
   ): Promise<AgentRunResult> {
     const lastRole = this.messages[this.messages.length - 1]?.role;
-    const hasSlack = this.deadline == null || this.deadline - Date.now() > 6_000;
+    const hasSlack = this.closingHasRoom(4_000);
 
     // 整题一次工具都没调用过，先补一次检索，否则「工具调用检查」必挂
     if (this.toolCallCount === 0 && hasSlack) {
@@ -241,7 +242,7 @@ export class Agent {
         } catch {
           // 收尾请求失败就换下一条话术，最后用已有内容兜底
         }
-        if (!hasSlack) break;
+        if (!this.closingHasRoom(2_000)) break;
       }
     }
 
@@ -291,7 +292,7 @@ export class Agent {
    * 所以这里单独发一次「只做整理」的请求：给问题 + 草稿，要求输出结论句，禁止复述推理。
    */
   private async condenseIntoAnswer(raw: string): Promise<string> {
-    if (this.deadline != null && this.deadline - Date.now() < 1_500) return '';
+    if (!this.closingHasRoom(1_500)) return '';
     if (this.signal?.aborted) return '';
 
     const question = this.messages.find(m => m.role === 'user')?.content ?? '';
@@ -413,9 +414,26 @@ export class Agent {
 
   /** 当前这次工具调用最多还能跑多久；没有硬上限就不限 */
   private toolCapMs(): number | undefined {
-    if (this.hardDeadline == null) return undefined;
-    // 留 3s 给「把结果写进上下文 + 模型给结论」，再晚就没有意义了
+    if (this.hardDeadline == null) return this.deadline == null ? undefined : this.deadline - Date.now() - 8_000;
+    // 硬上限：留 3s 给「把结果写进上下文 + 模型给结论」，再晚进程就被看门狗收了
     return this.hardDeadline - Date.now() - 3_000;
+  }
+
+  /**
+   * 收尾（不带工具的作答 + 压缩草稿）能用到什么时候。
+   *
+   * 软 deadline 只是「该开始写答案了」的标记，不是终点：hardDeadline 才是进程被收的时刻。
+   * 实测（bench 复盘）：把收尾也卡在软 deadline 上，软 deadline 一过就交「（达到最大工具调用轮数）」，
+   * 而其实后面还有十几秒根本没用——占位符必错，白白丢分。
+   */
+  private closeLimit(): number | undefined {
+    const limit = this.hardDeadline ?? this.deadline;
+    return limit == null ? undefined : limit - 4_000;
+  }
+
+  private closingHasRoom(needMs = 0): boolean {
+    const limit = this.closeLimit();
+    return limit == null || limit - Date.now() > needMs;
   }
 
   private isExpired(): boolean {

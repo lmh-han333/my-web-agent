@@ -1,6 +1,6 @@
 import { fetch } from 'undici';
 import type { WebFetchProvider, WebFetchRequest, WebFetchResult } from '../types.js';
-import { decodeBody, detectCharset, extractTitle, htmlToText } from '../html.js';
+import { decodeBody, detectCharset, extractLinks, extractTitle, htmlToText } from '../html.js';
 import { ocrImageWithStatus, type OcrResult } from '../ocr.js';
 
 const DEFAULT_UA = 'Mozilla/5.0 (compatible; my-web-agent/1.0; +https://github.com/lmh-han333/my-web-agent)';
@@ -94,18 +94,54 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
       const text = isHtml ? htmlToText(raw, finalUrl) : raw.trim();
 
       const truncated = text.length > maxChars;
+      if (req.links) {
+        // 只给链接：翻页/子栏目入口。数量封顶，避免导航站一样的长尾把上下文塞满。
+        const links = isHtml ? extractLinks(raw, finalUrl) : [];
+        return {
+          url: req.url,
+          finalUrl,
+          status: res.status,
+          contentType,
+          title,
+          content: links.length
+            ? `【页面链接】共 ${links.length} 个（同一地址取第一个）\n` +
+              links.map((l, i) => `${i + 1}. ${l.text || '(无文字)'} → ${l.url}`).join('\n')
+            : '【页面链接】这个页面上没有可用链接（可能是脚本渲染或纯文本）。',
+          truncated: false,
+          bytes: buf.byteLength,
+        };
+      }
       return {
         url: req.url,
         finalUrl,
         status: res.status,
         contentType,
         title,
-        content: truncated ? text.slice(0, maxChars) : text,
+        content: truncated ? withTail(text, maxChars) : text,
         truncated,
         bytes: buf.byteLength,
       };
     },
   };
+}
+
+/**
+ * 长页面截断：保留开头 + 结尾。
+ *
+ * 为什么不能只保留开头：题目要的字段（"更新时间/最近变更/更新日志"、联系方式、页脚里的备案信息）
+ * 在 CMS 站点上普遍排在页面靠后，只取前 N 字会让模型误以为"页面上没有这个字段"。
+ * 结尾片段带一句"中间省略"，模型看到就知道是截断而不是缺失，可以调大 max_chars 重抓。
+ */
+function withTail(text: string, maxChars: number): string {
+  const tailLen = Math.min(1_500, Math.floor(maxChars * 0.25));
+  const headLen = Math.max(0, maxChars - tailLen);
+  const omitted = text.length - headLen - tailLen;
+  if (tailLen <= 0 || omitted <= 0) return text.slice(0, maxChars);
+  return (
+    text.slice(0, headLen) +
+    `\n\n…（中间省略 ${omitted} 字）…\n\n` +
+    text.slice(text.length - tailLen)
+  );
 }
 
 /**

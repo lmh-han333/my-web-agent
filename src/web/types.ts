@@ -64,6 +64,8 @@ export interface WebFetchRequest {
   timeoutMs?: number;
   /** 返回正文的最大字符数，默认 20000 */
   maxChars?: number;
+  /** 只列出页面里的链接（翻页、找子栏目入口用），不返回正文 */
+  links?: boolean;
 }
 
 export interface WebFetchResult {

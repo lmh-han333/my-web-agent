@@ -5,6 +5,7 @@ import {
   decodeBingRedirect,
   decodeEntities,
   detectCharset,
+  extractLinks,
   htmlToText,
   resolveUrl,
   stripTags,
@@ -36,6 +37,30 @@ test('htmlToText 把图片保留成可抓地址（懒加载属性优先）', () 
 
   // 没给 base 时相对地址无法解析，就干脆不产出标记，不能产出半截路径
   assert.doesNotMatch(htmlToText('<img src="/a.png">'), /\[图片:/);
+});
+
+test('extractLinks 交出真实分页入口（去重、绝对化、跳过空链接）', () => {
+  const html = `
+    <div class="pager">
+      <a href="/cs/22291/list.htm">上一页</a>
+      <a href="/cs/22291/list3.htm">下一页</a>
+      <a href="/cs/22291/list3.htm">下一页</a>
+      <a href="javascript:void(0)">尾页</a>
+      <a href="#top">顶部</a>
+      <a href="list9.htm"><span>尾页</span></a>
+    </div>`;
+  const links = extractLinks(html, 'https://www2.scut.edu.cn/cs/22291/list2.htm');
+
+  assert.deepEqual(
+    links.map(l => l.url),
+    [
+      'https://www2.scut.edu.cn/cs/22291/list.htm',
+      'https://www2.scut.edu.cn/cs/22291/list3.htm',
+      'https://www2.scut.edu.cn/cs/22291/list9.htm',
+    ],
+  );
+  assert.equal(links[1].text, '下一页');
+  assert.equal(links[2].text, '尾页');
 });
 
 test('htmlToText 去掉脚本样式并按块级标签断行', () => {

@@ -128,13 +128,15 @@ test('http-fetch：跟随 302 重定向并记录最终 URL', async t => {
   assert.match(r.content, /正文标题/);
 });
 
-test('http-fetch：超长正文会被截断', async t => {
+test('http-fetch：超长正文会被截断，但保留结尾片段', async t => {
   const srv = await startServer();
   t.after(() => srv.close());
 
   const r = await createHttpFetchProvider().fetch({ url: `${srv.base}/html`, maxChars: 5 });
   assert.equal(r.truncated, true);
-  assert.ok(r.content.length <= 5);
+  // 头尾都留：开头 maxChars-tail，结尾 tail（题目要的"更新时间/更新日志"常在页面靠后）
+  assert.ok(r.content.includes('省略'), '中间要有省略标记，模型才知道是截断不是缺失');
+  assert.ok(r.content.length > 5, '结尾片段也要带出来');
 });
 
 test('http-fetch：非 2xx 直接报错', async t => {

@@ -94,12 +94,14 @@ export function createWebFetchTool(web: WebService, opts: { maxChars?: number } 
         description:
           '抓取指定 URL 并转成纯文本（自动识别 gbk/utf-8 编码、跟随重定向、去掉脚本样式）。' +
           '若 URL 本身就是图片，会自动做本地 OCR 返回识别出的文字；' +
-          '页面里出现的图片会以「[图片: 地址]」标注，需要图中的榜单/图表内容时再对这些地址调用一次 web_fetch。',
+          '页面里出现的图片会以「[图片: 地址]」标注，需要图中的榜单/图表内容时再对这些地址调用一次 web_fetch。' +
+          '设 links=true 时不返回正文，只列出页面上的链接（翻页、找栏目入口用，别去猜 list2.htm 这类序号地址）。',
         parameters: {
           type: 'object',
           properties: {
             url: { type: 'string', description: '完整 URL，必须以 http:// 或 https:// 开头' },
             max_chars: { type: 'number', description: '返回正文的最大字符数，默认 6000' },
+            links: { type: 'boolean', description: '只要页面链接列表（翻页/子栏目），不要正文' },
           },
           required: ['url'],
         },
@@ -110,8 +112,9 @@ export function createWebFetchTool(web: WebService, opts: { maxChars?: number } 
       const url = String(args.url ?? '').trim();
       if (!url) return 'web_fetch 失败：url 不能为空';
 
+      const links = args.links === true || args.links === 'true';
       const want = clamp(Number(args.max_chars ?? returnCap), 500, 20000);
-      const r = await web.fetch({ url, maxChars: want, timeoutMs: 10_000 });
+      const r = await web.fetch({ url, maxChars: want, links, timeoutMs: 10_000 });
 
       const header = [
         `URL: ${r.finalUrl}${r.finalUrl !== url ? `（原始: ${url}）` : ''}`,

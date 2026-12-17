@@ -89,6 +89,30 @@ export function extractTitle(html: string): string | undefined {
   return t || undefined;
 }
 
+/**
+ * 抽出页面里的链接，供「顺着站点自己的分页翻」用。
+ *
+ * 为什么需要：纯文本化会把 <a href> 全丢掉，模型只能猜「list22.htm」「list28.htm」这种序号页，
+ * 猜错就抓回空页，一题的步数全烧在瞎猜上（bench 复盘里的计数题就是这样翻错了十几页）。
+ * 站点自己的「下一页 / 尾页 / 更多」链接才是可靠入口，所以这里把它们原样交出来。
+ */
+export function extractLinks(html: string, base: string, limit = 60): Array<{ text: string; url: string }> {
+  const out: Array<{ text: string; url: string }> = [];
+  const seen = new Set<string>();
+  const re = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(html)) && out.length < limit) {
+    const href = /href\s*=\s*["']([^"']+)["']/i.exec(m[1])?.[1];
+    if (!href) continue;
+    const url = resolveUrl(href, base);
+    if (!url || seen.has(url)) continue;
+    seen.add(url);
+    const text = stripTags(m[2]).slice(0, 40);
+    out.push({ text, url });
+  }
+  return out;
+}
+
 /** 从 Content-Type 或 <meta charset> 里判断字符集（中文站点大量使用 gbk/gb2312） */
 export function detectCharset(contentType: string, head: Buffer): string {
   const fromHeader = /charset=["']?([\w-]+)/i.exec(contentType)?.[1];
