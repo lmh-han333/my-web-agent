@@ -68,6 +68,14 @@ const SYSTEM_PROMPT = [
   '   小数照常写 573.3；符号与名称按题目用词给（题目问"符号"就写"符号 R"）。',
   '   题目是"某值对应某名称/符号"这类映射时，按题目给定顺序逐项给映射，只回答被问到的条目，',
   '   不要把没问到的同类条目（同批发布的其他前缀、其他年份的数据）也列进结论句。',
+  '13. 题目一次问了两项以上（如"年龄和所在地""日期、名称和型号"）时，每一项都要给出：',
+  '    能查到几项就写几项，某项实在查不到也要给出最可能的值并注明依据；缺项等于整题判错，',
+  '    所以不要因为一项没查到就整段改写成"无法确认"。',
+  '14. 问"属于什么领域/类别/项目"时，给出题目所指内容最直接的那个类别词，不要上升到更宽的上位领域',
+  '    （问某项活动的领域，答案往往是一个具体的行业名，而不是"体育""文化"这种大类）；',
+  '    页面若有官方分类标签，优先照用标签原词。',
+  '15. 题目指向某个账号/博主/创作者时，先核对身份：同名账号要用平台认证、所在地、粉丝量等交叉确认，',
+  '    属性以该账号主页显示为准，不要拿同名的人或百科条目顶替。',
   '答案控制在 200 字以内：一句结论 + 两三句依据即可。',
 ].join('\n');
 
@@ -179,27 +187,36 @@ async function main(): Promise<void> {
   // 单题时间预算。平台的预检只给 60s，正式题 180s，所以默认取 55s：
   // 既能在预检里安全收尾，也远大于实测的单题耗时（13~33s）。
   const budgetMs = Number(process.env.AGENT_BUDGET_MS ?? 55_000);
-  const deadline = Date.now() + budgetMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + budgetMs;
+  // 预算分两段：前 60% 允许检索，后 40% 只允许作答。
+  // 实测失败模式：只卡总 deadline 时，模型会把 43s 全花在抓取上，
+  // 收尾时已无余量，最后交的是「未能给出结论」——白丢一分。
+  const toolDeadline = startedAt + Math.round(budgetMs * 0.6);
 
   const config = loadConfig();
   const dispatcher = buildDispatcher();
   const trace = new TraceRecorder(path.join(process.cwd(), 'math_trace.jsonl'), [key]);
 
   const written = new Map<string, { absPath: string; bytes: number }>();
+  // Agent 在下面才构造，这里先留一个取值接口给看门狗用
+  let peekAnswer: () => string = () => '';
 
   // 看门狗：预检只给 60s，如果模型侧卡住（网络抖动、网关排队），平台会先杀进程，
   // 整道题直接记「超时」0 分。到点自己先交一份合法结果，至少让这题进评判。
   const watchdog = setTimeout(() => {
     process.stderr.write('[warn] 到达时间预算上限，强制提交当前结果\n');
+    // 兜底也交真实内容：只要模型已经产出过可用文本就交它，交占位符等于必错
+    const salvaged = peekAnswer();
     emit({
-      answer: '（到达时间上限，未能给出完整结论）',
+      answer: redact(salvaged || '（到达时间上限，未能给出完整结论）', [key]),
       outputs: [...written.entries()].map(([rel, info]) => ({
         path: rel,
         content: describeFile(info.absPath, info.bytes),
       })),
       trace: trace.filePath,
     });
-  }, Math.max(5_000, budgetMs - 4_000));
+  }, Math.max(5_000, budgetMs - 3_000));
   watchdog.unref?.();
 
   const models = await resolveModelCandidates(baseUrl, key, dispatcher);
@@ -227,10 +244,12 @@ async function main(): Promise<void> {
     systemPrompt: SYSTEM_PROMPT,
     tools,
     maxSteps: 6,
-    // 留 12s 给「强制收尾」那一次不带工具的请求
-    deadline: deadline - 12_000,
+    // 留 10s 给「强制收尾」那一次不带工具的请求
+    deadline: deadline - 10_000,
+    toolDeadline,
     trace,
   });
+  peekAnswer = () => agent.peekAnswer();
 
   trace.system(SYSTEM_PROMPT);
 

@@ -20,6 +20,12 @@ export interface AgentOptions {
   maxSteps?: number;
   /** 绝对截止时间（epoch ms），到点就收尾，避免 bench 超时 */
   deadline?: number;
+  /**
+   * 「停止检索」的时间点（epoch ms）：过了这个时刻不再发带工具的请求，直接逼结论。
+   * 分成两段预算，是为了保证总有一段时间专门用来作答——只卡总 deadline 时，
+   * 模型会把时间全花在抓取上，最后连一句结论都产不出来，交白卷。
+   */
+  toolDeadline?: number;
   trace?: TraceRecorder;
   hooks?: AgentHooks;
   signal?: AbortSignal;
@@ -43,6 +49,9 @@ export class Agent {
   private specs: ToolSpec[];
   private maxSteps: number;
   private deadline?: number;
+  private toolDeadline?: number;
+  /** 目前手上最像答案的一段文本，看门狗兜底时用它，避免交出「未能给出结论」 */
+  private bestCandidate = '';
   private trace?: TraceRecorder;
   private hooks: AgentHooks;
   private signal?: AbortSignal;
@@ -53,6 +62,7 @@ export class Agent {
     this.specs = this.tools.map(t => t.spec);
     this.maxSteps = opts.maxSteps ?? 4;
     this.deadline = opts.deadline;
+    this.toolDeadline = opts.toolDeadline;
     this.trace = opts.trace;
     this.hooks = opts.hooks ?? {};
     this.signal = opts.signal;
@@ -84,8 +94,10 @@ export class Agent {
         break;
       }
 
+      // 检索预算用完后就把工具收走：后面几轮只允许输出结论
+      const allowTools = !this.toolsClosed();
       const res = await this.llm.chat(this.messages, {
-        tools: this.specs.length ? this.specs : undefined,
+        tools: this.specs.length && allowTools ? this.specs : undefined,
         stream: Boolean(this.hooks.onDelta),
         onDelta: this.hooks.onDelta,
         signal: this.signal,
@@ -93,6 +105,9 @@ export class Agent {
 
       lastContent = res.content || lastContent;
       lastReasoning = res.reasoning || lastReasoning;
+
+      const candidate = pickAnswer(res.content, res.reasoning);
+      if (candidate && !looksLikeScratchpad(candidate)) this.bestCandidate = candidate;
 
       const assistantMsg: ChatMessage = {
         role: 'assistant',
@@ -103,9 +118,23 @@ export class Agent {
       this.trace?.assistant(res.content ?? '', res.toolCalls);
 
       if (res.toolCalls.length === 0) {
-        const answer = pickAnswer(res.content, res.reasoning);
-        if (answer) return { answer, steps: step + 1, timedOut: false };
+        if (candidate) {
+          // 模型可能把英文自我对话/试算草稿当结论交出来，这种直接压缩，不能原样提交
+          if (looksLikeScratchpad(candidate)) {
+            const condensed = await this.condenseIntoAnswer(res.reasoning || candidate);
+            if (condensed) {
+              this.messages.push({ role: 'assistant', content: condensed });
+              this.trace?.assistant(condensed);
+              return { answer: condensed, steps: step + 1, timedOut: false };
+            }
+          } else {
+            return { answer: candidate, steps: step + 1, timedOut: false };
+          }
+        }
       }
+
+      // 工具已经收走，模型还坚持要调：不再执行，交给收尾逻辑逼结论
+      if (!allowTools) break;
 
       for (const call of res.toolCalls) {
         const name = call.function.name;
@@ -150,9 +179,9 @@ export class Agent {
     step: number,
   ): Promise<AgentRunResult> {
     const lastRole = this.messages[this.messages.length - 1]?.role;
-    const hasSlack = this.deadline == null || this.deadline - Date.now() > 10_000;
+    const hasSlack = this.deadline == null || this.deadline - Date.now() > 6_000;
 
-    if (lastRole === 'tool' && hasSlack && !this.signal?.aborted) {
+    if ((lastRole === 'tool' || lastRole === 'assistant') && hasSlack && !this.signal?.aborted) {
       const nudges = [
         '（系统提示）资料已经够了，请直接输出最终答案，不要再调用任何工具。',
         '（系统提示）只输出最终答案本身：一句话，给出最具体的数值或名词，不要解释检索过程。',
@@ -198,10 +227,16 @@ export class Agent {
     return {
       answer:
         salvaged ||
+        this.bestCandidate ||
         (timedOut ? '（已到时间上限，未能给出完整结论）' : '（达到最大工具调用轮数，未能给出最终结论）'),
       steps: step,
       timedOut,
     };
+  }
+
+  /** 给外部看门狗用：当前最像答案的一段文本（可能是答案，也可能还没成形） */
+  peekAnswer(): string {
+    return this.bestCandidate;
   }
 
   /**
@@ -253,6 +288,11 @@ export class Agent {
 
   private isExpired(): boolean {
     return this.deadline != null && Date.now() >= this.deadline;
+  }
+
+  /** 检索阶段是否已经结束（结束后不再发任何带工具的请求） */
+  private toolsClosed(): boolean {
+    return this.toolDeadline != null && Date.now() >= this.toolDeadline;
   }
 }
 
