@@ -88,6 +88,13 @@ const SYSTEM_PROMPT = [
   '         改答该账号最出名的代表作、被转载最多的那条内容属于什么领域。',
   '17. 某个页面抓不到（403 / 超时 / 要登录 / 域名不可达）时，不要反复硬抓，也不要停下来写英文自我提问；',
   '    改用搜索结果摘要里已有的信息作答：给出最可能的答案，并注明来源和"该页抓取受限"。',
+  '18. 计数题（"共多少条/多少个/多少篇"）必须逐条数出来：翻页遍历、或用 site: 检索逐条列举，',
+  '    不许用"每月平均几条 × 几个月"这类密度估算。页面只返回前几页时，说明数到第几条、还差多少，',
+  '    仍要给出确切数字，不能给"约 15 条"这种约数。',
+  '19. 题目问平台个人资料页上填写的字段（年龄、所在地、简介、性别、学校）时，答"用户在平台上填的值"；',
+  '    不要用真实出生年月或户籍资料反推——资料页上的年龄常与真实年龄不一致，按真实年龄答会判错。',
+  '    主页抓不到（要登录 / JS 动态加载）时，先找搜索结果里被转述的主页字段（形如"29岁""湖南长沙"），',
+  '    照抄那个值；连转述都没有才按公开资料推算并注明是推算值，不要写"无法确认"。',
   '答案控制在 200 字以内：一句结论 + 两三句依据即可。',
 ].join('\n');
 
@@ -201,10 +208,11 @@ async function main(): Promise<void> {
   const budgetMs = Number(process.env.AGENT_BUDGET_MS ?? 55_000);
   const startedAt = Date.now();
   const deadline = startedAt + budgetMs;
-  // 预算分两段：前 60% 允许检索，后 40% 只允许作答。
+  // 预算分两段：前 50% 允许检索，后 50% 只允许作答。
   // 实测失败模式：只卡总 deadline 时，模型会把 43s 全花在抓取上，
   // 收尾时已无余量，最后交的是「未能给出结论」——白丢一分。
-  const toolDeadline = startedAt + Math.round(budgetMs * 0.6);
+  // 检索段从 60% 收到 50%：复跑时出现过「52.8s 交占位符」，说明收尾请求被看门狗截断了。
+  const toolDeadline = startedAt + Math.round(budgetMs * 0.5);
 
   const config = loadConfig();
   const dispatcher = buildDispatcher();
@@ -256,8 +264,9 @@ async function main(): Promise<void> {
     systemPrompt: SYSTEM_PROMPT,
     tools,
     maxSteps: 6,
-    // 留 10s 给「强制收尾」那一次不带工具的请求
-    deadline: deadline - 10_000,
+    // 留 18s 给「强制收尾」：两次收尾请求 + 一次压缩，每次单独限时，
+    // 保证在看门狗（budget-3s）之前一定能把结论交出去
+    deadline: deadline - 18_000,
     toolDeadline,
     trace,
   });

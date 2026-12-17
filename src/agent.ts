@@ -204,7 +204,7 @@ export class Agent {
           const res = await this.llm.chat([...this.messages, { role: 'user', content: nudge }], {
             stream: Boolean(this.hooks.onDelta),
             onDelta: this.hooks.onDelta,
-            signal: this.signal,
+            signal: this.closingSignal(),
             temperature: 0,
           });
 
@@ -237,6 +237,13 @@ export class Agent {
       salvaged = condensed;
     }
 
+    // 最后一搏：整轮没产出可用文本，但手上有检索结果，就用证据压一句结论，
+    // 总比交「（达到最大工具调用轮数）」这种占位符强（占位符必错，压出来还有可能对）。
+    if (!salvaged && !this.bestCandidate) {
+      const evidence = this.lastToolEvidence();
+      if (evidence) salvaged = await this.condenseIntoAnswer(evidence);
+    }
+
     return {
       answer:
         salvaged ||
@@ -252,6 +259,15 @@ export class Agent {
     return this.bestCandidate;
   }
 
+  /** 最近一次工具返回的内容（截断），用于「模型没写出结论」时压答案 */
+  private lastToolEvidence(): string {
+    for (let i = this.messages.length - 1; i >= 0; i--) {
+      const m = this.messages[i];
+      if (m.role === 'tool' && m.content) return m.content.slice(0, 4000);
+    }
+    return '';
+  }
+
   /**
    * 把「思考草稿」压成一句最终答案。
    *
@@ -260,35 +276,40 @@ export class Agent {
    * 所以这里单独发一次「只做整理」的请求：给问题 + 草稿，要求输出结论句，禁止复述推理。
    */
   private async condenseIntoAnswer(raw: string): Promise<string> {
-    if (this.deadline != null && this.deadline - Date.now() < 3_000) return '';
+    if (this.deadline != null && this.deadline - Date.now() < 1_500) return '';
     if (this.signal?.aborted) return '';
 
     const question = this.messages.find(m => m.role === 'user')?.content ?? '';
 
-    try {
-      const res = await this.llm.chat(
-        [
-          {
-            role: 'system',
-            content:
-              '你是答案整理器。把给定的思考过程整理成最终答案：第一句给结论（具体数值、名词或选项），' +
-              '必要时再补一句依据。不要复述推理步骤，不要把自我提问、试算草稿写进去；' +
-              '答案语言与问题一致（中文问题用中文回答）。',
-          },
-          {
-            role: 'user',
-            content: `问题：${question}\n\n思考过程：\n${raw.slice(-4000)}\n\n请只输出最终答案。`,
-          },
-        ],
-        { stream: false, temperature: 0, signal: this.signal },
-      );
+    for (const instruction of CONDENSE_INSTRUCTIONS) {
+      try {
+        const res = await this.llm.chat(
+          [
+            { role: 'system', content: instruction },
+            {
+              role: 'user',
+              content: `问题：${question}\n\n思考过程：\n${raw.slice(-4000)}\n\n请只输出最终答案。`,
+            },
+          ],
+          { stream: false, temperature: 0, signal: this.closingSignal() },
+        );
 
-      const text = (res.content ?? '').trim();
-      if (!text || looksLikeScratchpad(text)) return '';
-      return text.slice(0, 600);
-    } catch {
-      return '';
+        const text = (res.content ?? '').trim();
+        if (text && !looksLikeScratchpad(text)) return text.slice(0, 600);
+      } catch {
+        // 换下一条话术
+      }
     }
+    return '';
+  }
+
+  /** 收尾阶段每一次请求的截止信号：宁可这次请求失败，也不要把看门狗的时间吃掉 */
+  private closingSignal(): AbortSignal {
+    const now = Date.now();
+    const remain = this.deadline != null ? this.deadline - now : 60_000;
+    const cap = Math.max(4_000, Math.min(14_000, remain));
+    const timeout = AbortSignal.timeout(cap);
+    return this.signal ? AbortSignal.any([this.signal, timeout]) : timeout;
   }
 
   /**
@@ -361,6 +382,15 @@ export class Agent {
     return this.toolDeadline != null && Date.now() >= this.toolDeadline;
   }
 }
+
+/** 把思考过程压成答案的几条话术，第一条不成就换下一条（收尾时间只够试一两次） */
+const CONDENSE_INSTRUCTIONS = [
+  '你是答案整理器。把给定的思考过程整理成最终答案：第一句给结论（具体数值、名词或选项），' +
+    '必要时再补一句依据。不要复述推理步骤，不要把自我提问、试算草稿写进去；' +
+    '答案语言与问题一致（中文问题用中文回答）。',
+  '只输出一行结论，不要任何推理、不要"我认为""也许"。答案必须落在具体数值或名词上，' +
+    '中文问题用中文。看不出精确值就给最可能的值。',
+];
 
 function safeParseArgs(raw: string): Record<string, unknown> {
   if (!raw || !raw.trim()) return {};
