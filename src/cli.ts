@@ -213,11 +213,12 @@ async function main(): Promise<void> {
   const budgetMs = Number(process.env.AGENT_BUDGET_MS ?? 55_000);
   const startedAt = Date.now();
   const deadline = startedAt + budgetMs;
-  // 预算分两段：前 50% 允许检索，后 50% 只允许作答。
+  // 预算分两段：前段允许检索，后段只允许作答。
   // 实测失败模式：只卡总 deadline 时，模型会把 43s 全花在抓取上，
   // 收尾时已无余量，最后交的是「未能给出结论」——白丢一分。
-  // 检索段从 60% 收到 50%：复跑时出现过「52.8s 交占位符」，说明收尾请求被看门狗截断了。
-  const toolDeadline = startedAt + Math.round(budgetMs * 0.5);
+  // 0.55：v2 第 5 轮的计数题在 27s 才抓到正确列表页，手里还没有任何结论，
+  // 这时把工具收走只会逼它交出「先试 list.htm」这种计划稿，所以检索段略放宽。
+  const toolDeadline = startedAt + Math.round(budgetMs * 0.55);
   // 硬上限：慢工具（主要是图片 OCR，本机 CPU 一次要 10~17s）可以给模型补时间，
   // 但整题不超过 budget + 13s，避免踩到平台的单题时限。
   const hardDeadline = startedAt + budgetMs + 13_000;
@@ -273,8 +274,9 @@ async function main(): Promise<void> {
     tools,
     maxSteps: 6,
     // 留 18s 给「强制收尾」：两次收尾请求 + 一次压缩，每次单独限时，
-    // 保证在看门狗（budget-3s）之前一定能把结论交出去
-    deadline: deadline - 18_000,
+    // 保证在看门狗（hardDeadline-2s）之前一定能把结论交出去；
+    // 留 15s 给收尾请求（每次单独限时 4~14s，失败还有证据压答案兜底）
+    deadline: deadline - 15_000,
     toolDeadline,
     hardDeadline,
     trace,

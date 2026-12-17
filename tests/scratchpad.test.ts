@@ -29,6 +29,20 @@ test('looksLikeScratchpad：短英文答案不误判（英文题仍可英文作�
   assert.equal(looksLikeScratchpad(''), false);
 });
 
+test('looksLikeScratchpad：中文「下一步计划」也算草稿', () => {
+  // 实测 ws-5387D7（华工计数题）：模型把行动计划当答案交了
+  const plan =
+    '先试 https://www2.scut.edu.cn/cs/22291/list.htm 栏目 22291 可能是"本科生通知"。' +
+    '一次 fetch 只能一页，也许 list.htm 默认显示全部？也可尝试 list2.htm 等。考虑时间：先抓 list.htm。';
+  assert.equal(looksLikeScratchpad(plan), true);
+  // 带地址的第一人称计划，同样不能当答案
+  assert.equal(looksLikeScratchpad('我先抓 https://example.com/list.htm 看看有没有日期。'), true);
+
+  // 正常中文结论不能被误判
+  assert.equal(looksLikeScratchpad('16。依据：该栏目 8-9 月共 16 条通知，逐条计数得 16。'), false);
+  assert.equal(looksLikeScratchpad('答案是 2009-09-05，1 号钟和 3 号钟共用 1 号钟架，Layout 2.X1。'), false);
+});
+
 test('pickAnswer：content 优先，空则从思维链末尾取', () => {
   assert.equal(pickAnswer('结论：42', 'thinking...'), '结论：42');
   const salvaged = pickAnswer('', '第一行\n第二行\n第三行');

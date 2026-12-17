@@ -192,13 +192,91 @@ async function parseJson(res: Awaited<ReturnType<typeof fetch>>): Promise<ChatRe
   const message = data.choices?.[0]?.message as
     | { content?: string | null; reasoning_content?: string | null; tool_calls?: ToolCall[] }
     | undefined;
+  // 有的模型（实测 DeepSeek 走平台网关时）会把工具调用写成正文里的专用标记，
+  // 而不是标准的 tool_calls 字段；不还原就等于「模型想干活、我们当它没干活」。
+  const extracted = extractDsmlToolCalls(message?.content ?? '');
+  const native = normalizeToolCalls(message?.tool_calls ?? []);
   return {
-    content: message?.content ?? '',
-    toolCalls: normalizeToolCalls(message?.tool_calls ?? []),
+    content: extracted.content,
+    toolCalls: native.length ? native : extracted.toolCalls,
     model: data.model ?? '',
     reasoning: message?.reasoning_content ?? undefined,
     usage: data.usage,
   };
+}
+
+/**
+ * 把正文里内嵌的「伪 tool_calls 标记」还原成真正的工具调用，并把这段标记从正文里摘掉。
+ *
+ * 实测形态（DeepSeek 的 DSML 标记，分隔符是全角竖线）：
+ *   <｜｜DSML｜｜tool_calls>
+ *     <｜｜DSML｜｜invoke name="web_fetch">
+ *       <｜｜DSML｜｜parameter name="url" string="true">https://…</｜｜DSML｜｜parameter>
+ * 只做「结构化标记 → 调用」的翻译，不猜模型意图：解析不出 invoke 就原样返回，交给上层兜底。
+ */
+export function extractDsmlToolCalls(raw: string): { content: string; toolCalls: ToolCall[] } {
+  if (!raw || !raw.includes('｜｜') || !/invoke\s+name=/.test(raw)) return { content: raw, toolCalls: [] };
+
+  // 先按 invoke 切开，再在每个 invoke 里按 parameter 切开：
+  // 值一律取到下一个 opening tag 或收尾标签之前，避免把 </…parameter> 一起吞进来。
+  const invokes = [...raw.matchAll(/invoke\s+name="([^"]+)"[^>]*>/g)];
+  const calls: ToolCall[] = [];
+
+  for (let i = 0; i < invokes.length; i++) {
+    const inv = invokes[i];
+    const name = (inv[1] ?? '').trim();
+    if (!name) continue;
+    const bodyStart = (inv.index ?? 0) + inv[0].length;
+    const bodyEnd = i + 1 < invokes.length ? invokes[i + 1].index ?? raw.length : raw.length;
+    const body = raw.slice(bodyStart, bodyEnd);
+
+    const args: Record<string, unknown> = {};
+    const params = [...body.matchAll(/parameter\s+name="([^"]+)"([^>]*)>/g)];
+    for (let j = 0; j < params.length; j++) {
+      const p = params[j];
+      const key = (p[1] ?? '').trim();
+      if (!key) continue;
+      const start = (p.index ?? 0) + p[0].length;
+      const end = j + 1 < params.length ? params[j + 1].index ?? body.length : body.length;
+      let value = body.slice(start, end);
+      const closeAt = value.indexOf('</');
+      if (closeAt >= 0) value = value.slice(0, closeAt);
+      value = value.trim();
+      if (/string="false"/i.test(p[2] ?? '')) {
+        if (/^(true|false)$/i.test(value)) args[key] = value.toLowerCase() === 'true';
+        else {
+          const n = Number(value);
+          args[key] = value !== '' && Number.isFinite(n) ? n : value;
+        }
+      } else {
+        args[key] = value;
+      }
+    }
+
+    calls.push({
+      id: `dsml_${calls.length + 1}`,
+      type: 'function',
+      function: { name, arguments: JSON.stringify(args) },
+    });
+  }
+
+  if (!calls.length) return { content: raw, toolCalls: [] };
+
+  // 标记本身要从正文里删掉：它是调用语法，不是答案，留着会被当结论提交。
+  // 从 tool_calls 块的开头整段截断（实测标记总是写在调用之后），再清掉残留符号。
+  let content = raw;
+  const blockAt = content.search(/<[^>]*tool_calls[^>]*>/);
+  const invokeAt = content.search(/<[^>]*invoke[^>]*>/);
+  const cutAt = blockAt >= 0 ? blockAt : invokeAt;
+  if (cutAt > 0) content = content.slice(0, cutAt);
+  content = content
+    .replace(/<[^>]*｜｜[^>]*>/g, '')
+    .replace(/｜｜[^｜\n]*｜｜?/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  return { content, toolCalls: calls };
 }
 
 /** 解析 SSE：content 增量回调，tool_calls 按 index 拼接分片 */
@@ -255,9 +333,11 @@ async function parseSse(res: Awaited<ReturnType<typeof fetch>>, onDelta?: (t: st
     }
   }
 
+  const extracted = extractDsmlToolCalls(content);
+  const native = normalizeToolCalls(toolCalls.filter(Boolean));
   return {
-    content,
-    toolCalls: normalizeToolCalls(toolCalls.filter(Boolean)),
+    content: extracted.content,
+    toolCalls: native.length ? native : extracted.toolCalls,
     model: '',
     reasoning: reasoning || undefined,
     usage,

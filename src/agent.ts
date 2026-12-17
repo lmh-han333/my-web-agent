@@ -146,8 +146,12 @@ export class Agent {
         }
       }
 
-      // 工具已经收走，模型还坚持要调：不再执行，交给收尾逻辑逼结论
-      if (!allowTools) break;
+      // 工具窗口过了，但手上还没有任何可用结论：这时把工具收走只会逼出「计划稿」，
+      // 所以只要还剩 8s 以上就再放行这一次调用（有结论时按原计划收工具，把时间留给写答案）。
+      if (!allowTools) {
+        const slack = this.deadline == null || this.deadline - Date.now() > 8_000;
+        if (this.bestCandidate || !slack) break;
+      }
 
       for (const call of res.toolCalls) {
         const name = call.function.name;
@@ -495,6 +499,15 @@ export function looksLikeScratchpad(text: string): boolean {
   if (total === 0) return false;
 
   const asciiRatio = letters / total;
+
+  // 中文的「过程稿」：模型把下一步计划当结论交了（实测 ws-5387D7 交的就是
+  // 「先试 https://…list.htm 栏目 22291 可能是… 也可尝试 list2.htm 考虑时间：先抓 list.htm」）。
+  // 判据用「多处计划动词」而不是单个词，避免把正常答案里的「可能是」误伤。
+  const planMarkers =
+    t.match(/(先试|先抓|先看|先查|先读|也可以试|也可尝试|再试|试试|下一步|考虑时间|我用一次调用|不确定|暂时|也许|看是否有|待确认|稍后)/g) ?? [];
+  const hasBareUrl = /(?:https?:\/\/|www\.)\S+/.test(t);
+  if (planMarkers.length >= 2) return true;
+  if (hasBareUrl && planMarkers.length >= 1) return true;
 
   // 祈使/自问式开头，最典型的草稿
   if (
