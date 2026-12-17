@@ -358,7 +358,7 @@ export class Agent {
     const startedAt = Date.now();
     let result: string;
     try {
-      result = await tool.run({ query });
+      result = await this.runTool(tool, { query });
     } catch (e) {
       result = `工具执行失败: ${(e as Error).message}`;
     }
@@ -381,7 +381,37 @@ export class Agent {
     if (!tool) {
       return `未知工具: ${name}；可用工具: ${this.tools.map(t => t.spec.function.name).join(', ')}`;
     }
-    return tool.run(args);
+    return this.runTool(tool, args);
+  }
+
+  /**
+   * 调一个工具，但一定在本题剩余时间内收口。
+   *
+   * 为什么必须有：进程被看门狗 kill 时，正在跑的工具调用会留下一条「只有开始、没有结果」的
+   * 轨迹记录（实测 bench 的 trace 里出现 result_received:false），判题侧会当成一次没有完成的
+   * 工具调用。宁可在预算用完时把调用标成「已中断」并带上结果文本，也不能让它悬空。
+   */
+  private async runTool(tool: AgentTool, args: Record<string, unknown>): Promise<string> {
+    const pending = tool.run(args);
+    const capMs = this.toolCapMs();
+    if (capMs == null) return pending;
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const guard = new Promise<string>(resolve => {
+      timer = setTimeout(() => resolve(TOOL_INTERRUPTED), Math.max(0, capMs));
+    });
+    try {
+      return await Promise.race([pending, guard]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /** 当前这次工具调用最多还能跑多久；没有硬上限就不限 */
+  private toolCapMs(): number | undefined {
+    if (this.hardDeadline == null) return undefined;
+    // 留 3s 给「把结果写进上下文 + 模型给结论」，再晚就没有意义了
+    return this.hardDeadline - Date.now() - 3_000;
   }
 
   private isExpired(): boolean {
@@ -406,7 +436,8 @@ export class Agent {
   }
 }
 
-/** 把思考过程压成答案的几条话术，第一条不成就换下一条（收尾时间只够试一两次） */
+/** 工具被时间上限中断时回灌给模型的文本：既让模型知道别再等，也是一条合法的工具结果 */
+const TOOL_INTERRUPTED = '（该工具调用已超出本题剩余时间，被中断，没有返回内容；请用已有资料作答）';
 const CONDENSE_INSTRUCTIONS = [
   '你是答案整理器。把给定的思考过程整理成最终答案：第一句给结论（具体数值、名词或选项），' +
     '必要时再补一句依据。不要复述推理步骤，不要把自我提问、试算草稿写进去；' +

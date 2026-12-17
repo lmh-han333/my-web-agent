@@ -16,7 +16,7 @@ export interface HttpFetchOptions {
   timeoutMs?: number;
   maxBytes?: number;
   userAgent?: string;
-  /** 图片 OCR 的时间上限。OCR 是本机 CPU 活，和网络抓取的时间没关系，单独给 */
+  /** 图片 OCR 的时间上限。OCR 是本机 CPU 活，和网络抓取的时间没关系，单独给；不传就用 ocr.ts 的默认值/环境变量 */
   ocrTimeoutMs?: number;
 }
 
@@ -28,7 +28,9 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
   const timeoutMs = opts.timeoutMs ?? 15_000;
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
   const userAgent = opts.userAgent ?? DEFAULT_UA;
-  const ocrTimeoutMs = opts.ocrTimeoutMs ?? 24_000;
+  // 不在这里定默认值：默认预算（含 OCR_TIMEOUT_MS/OCR_TOTAL_MS）集中在 ocr.ts，
+  // 免得两处各写一个 24s/30s 互相打架
+  const ocrTimeoutMs = opts.ocrTimeoutMs;
 
   return {
     id: 'http-fetch',

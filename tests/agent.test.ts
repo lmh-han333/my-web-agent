@@ -133,6 +133,57 @@ test('Agent：模型一次工具都不调就直接答题时，自动补一次检
   assert.ok(records.some(r2 => r2.role === 'tool' && r2.name === 'web_search'), '轨迹里要留下这次调用');
 });
 
+test('Agent：工具跑不完也要收口，轨迹里不留「有调用没结果」的记录', async () => {
+  // 实测失败模式：看门狗把进程 kill 时，正在跑的工具只剩一条「开始」记录，
+  // bench 的 trace 里就出现 result_received:false，判题侧当成一次没完成的调用。
+  const neverEnding: AgentTool = {
+    spec: echoTool.spec,
+    run: () => new Promise<string>(() => {}),
+  };
+
+  const onceThenStop = {
+    async chat(messages: ChatMessage[]): Promise<ChatResponse> {
+      const toolMsg = messages.find(m => m.role === 'tool');
+      if (!toolMsg) {
+        return {
+          content: '',
+          model: 'fake',
+          toolCalls: [{ id: 'c1', type: 'function', function: { name: 'web_search', arguments: '{}' } }],
+        };
+      }
+      return { content: '根据已有资料回答', toolCalls: [], model: 'fake' };
+    },
+  } as unknown as LlmClient;
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cap-'));
+  const trace = new TraceRecorder(path.join(dir, 't.jsonl'));
+  const agent = new Agent({
+    llm: onceThenStop,
+    systemPrompt: 's',
+    tools: [neverEnding],
+    maxSteps: 2,
+    deadline: Date.now() + 10_000,
+    hardDeadline: Date.now() + 1_500,
+    trace,
+  });
+
+  const startedAt = Date.now();
+  const r = await agent.run('q');
+  trace.close();
+  assert.ok(Date.now() - startedAt < 5_000, '不能被一个卡死的工具拖住');
+
+  const toolRecord = agent.messages.find(m => m.role === 'tool');
+  assert.match(toolRecord?.content ?? '', /中断/);
+
+  const records = fs.readFileSync(trace.filePath, 'utf-8').trim().split('\n').map(l => JSON.parse(l));
+  const tool = records.find(x => x.role === 'tool');
+  assert.ok(tool, '轨迹里要有这次调用');
+  assert.equal(typeof tool.result, 'string', 'tool 记录必须带 result');
+  assert.equal(typeof tool.end_time, 'number', 'tool 记录必须带 end_time');
+  assert.ok(tool.end_time >= tool.time);
+  assert.match(r.answer, /根据已有资料/);
+});
+
 test('TraceRecorder：seq 连续、字段合法、一行一个 JSON', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-'));
   const file = path.join(dir, 'math_trace.jsonl');

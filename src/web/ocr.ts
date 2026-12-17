@@ -104,7 +104,7 @@ export async function ocrImageWithStatus(buf: Buffer, opts: { timeoutMs?: number
     await fs.writeFile(file, buf);
 
     // 两遍识别共享一份时间预算：第一遍给大头，第二遍只够兜底
-    const first = Math.max(10_000, Math.round(budget * 0.62));
+    const first = Math.max(15_000, Math.round(budget * 0.7));
     const second = budget - first;
 
     const t0 = Date.now();
@@ -116,8 +116,23 @@ export async function ocrImageWithStatus(buf: Buffer, opts: { timeoutMs?: number
       remember(key, text);
       return done('ok', text.slice(0, MAX_CHARS));
     }
-    // 第一遍被超时打断：这张图就是慢，再跑一遍 psm 3 也来不及
-    if (r1.timedOut) return done('timeout');
+
+    // 第一遍被超时打断：这台机器上同一张图 13~18s 波动，差一点没跑完很常见，
+    // 所以还有预算就原地重跑一遍同样的版面模式，而不是让模型再发一次请求去赌。
+    if (r1.timedOut) {
+      const rest = Math.min(TOTAL_BUDGET_MS - spentMs, 20_000);
+      if (rest < 12_000) return done('timeout');
+
+      const t2 = Date.now();
+      const r2 = await runTesseract(file, '6', rest);
+      spentMs += Date.now() - t2;
+      text = tidy(r2.text);
+      if (text.length >= 8) {
+        remember(key, text);
+        return done('ok', text.slice(0, MAX_CHARS));
+      }
+      return done(r2.timedOut ? 'timeout' : 'empty');
+    }
 
     if (second < 6_000) {
       remember(key, '');
