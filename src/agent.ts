@@ -221,7 +221,8 @@ export class Agent {
     let salvaged = pickAnswer(lastContent, lastReasoning);
     if (salvaged && looksLikeScratchpad(salvaged)) {
       const condensed = await this.condenseIntoAnswer(lastReasoning || salvaged);
-      if (condensed) salvaged = condensed;
+      // 压缩失败就不要交草稿：英文自我对话当答案，既是 0 分也是脏数据
+      salvaged = condensed;
     }
 
     return {
@@ -347,10 +348,19 @@ export function looksLikeScratchpad(text: string): boolean {
   const asciiRatio = letters / total;
 
   // 祈使/自问式开头，最典型的草稿
-  if (/^(need|let's|let me|wait|hmm|okay so|maybe|actually|i need|i should)\b/i.test(t)) return true;
+  if (
+    /^(need|let's|let me|wait|hmm|okay so|maybe|actually|probably|i need|i should|i can't|i cannot|i couldn't|i don't)\b/i.test(
+      t,
+    )
+  ) {
+    return true;
+  }
 
   // 英文自我对话的强信号
-  const monologue = /\b(let's|let me|wait|hmm|maybe try|i should|i need|so that gives|that gives|not available|try fetching)\b/i.test(t);
+  const monologue =
+    /\b(let's|let me|let me think|wait|hmm|maybe try|i should|i need|i can't|i cannot|i couldn't|so that gives|that gives|not available|try fetching|try fetching|probably the)\b/i.test(
+      t,
+    );
 
   // 长英文 + 大量问号/破折号式自我质询，且几乎没有中文
   if (asciiRatio > 0.85 && letters > 40) return true;

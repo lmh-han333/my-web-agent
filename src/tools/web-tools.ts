@@ -63,6 +63,16 @@ export function createWebSearchTool(web: WebService, opts: WebSearchToolOptions 
         lines.push('', formatItem(item, i + 1));
       });
 
+      // 题目问「某人获赞/播放量最高的那条内容」时，模型最容易的错法是拿第一条结果就下结论。
+      // 这里把摘要里能读到的热度数字抽出来排序，给它一张可以直接比较的表。
+      const ranked = rankByEngagement(result.results);
+      if (ranked.length >= 2) {
+        lines.push('', '『候选热度排序』（同上结果的摘要热度数字，供"最高赞/最高播放"类问题比较，数值越大越热）');
+        ranked.forEach((r, i) => {
+          lines.push(`${i + 1}. ${formatEngagement(r.value)} · ${r.item.title} · ${r.item.url}`);
+        });
+      }
+
       if (result.errors?.length) {
         lines.push('', `部分后端降级: ${result.errors.join('；')}`);
       }
@@ -182,6 +192,57 @@ function formatItem(item: WebSearchItem, index: number): string {
   ]
     .filter(Boolean)
     .join('\n');
+}
+
+/**
+ * 从摘要里抽「热度」数字：赞同 1.2 万、播放量 180 万、点赞 3400、观看 12.3w…
+ *
+ * 只认「指标词 + 紧邻数字」这种明确搭配，避免把正文里的年份、页码当成热度。
+ * 抽不到就返回 null，宁缺勿错——排错序比不排序更糟。
+ */
+export function engagementOf(text: string): number | null {
+  const src = (text ?? '').replace(/\s+/g, ' ');
+  const re =
+    /(赞同|点赞|获赞|赞|播放量|播放|观看|浏览量|浏览|阅读量|阅读|收藏)\s*(?:数|量|次数)?\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(万|亿|w|W|k|K)?/g;
+
+  let best: number | null = null;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(src)) !== null) {
+    const raw = Number(m[2]);
+    if (!Number.isFinite(raw) || raw <= 0) continue;
+    const unit = m[3];
+    const factor =
+      unit === '万' || unit === 'w' || unit === 'W'
+        ? 1e4
+        : unit === '亿'
+          ? 1e8
+          : unit === 'k' || unit === 'K'
+            ? 1e3
+            : 1;
+    const value = raw * factor;
+    if (best == null || value > best) best = value;
+  }
+  return best;
+}
+
+export function formatEngagement(value: number): string {
+  if (value >= 1e8) return `${trimZero(value / 1e8)}亿`;
+  if (value >= 1e4) return `${trimZero(value / 1e4)}万`;
+  return String(Math.round(value));
+}
+
+function trimZero(n: number): string {
+  return (Math.round(n * 10) / 10).toString();
+}
+
+/** 把搜索结果按摘要里的热度数字降序排一张候选表，供「最热那条」类问题比较 */
+function rankByEngagement(items: WebSearchItem[]): { item: WebSearchItem; value: number }[] {
+  const ranked: { item: WebSearchItem; value: number }[] = [];
+  for (const item of items) {
+    const value = engagementOf(`${item.title} ${item.summary}`);
+    if (value != null) ranked.push({ item, value });
+  }
+  return ranked.sort((a, b) => b.value - a.value);
 }
 
 function clamp(n: number, lo: number, hi: number): number {
