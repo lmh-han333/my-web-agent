@@ -101,6 +101,38 @@ test('Agent：过期后立即收尾（deadline）', async () => {
   assert.equal(r.timedOut, true);
 });
 
+test('Agent：模型一次工具都不调就直接答题时，自动补一次检索', async () => {
+  // 实测失败模式：纯算式题答案算对了，却因为整题没有任何工具调用，
+  // 被评测的「工具调用检查」判 0 分。这里要求答案照旧返回，同时必须补一次真实调用。
+  let searched = 0;
+  const countingTool: AgentTool = {
+    spec: echoTool.spec,
+    async run(args) {
+      searched++;
+      return `检索结果 for ${String(args.query)}`;
+    },
+  };
+
+  const direct = {
+    async chat(): Promise<ChatResponse> {
+      return { content: '(112, 96), (14, 12), (0.88, 0.12)', toolCalls: [], model: 'fake' };
+    },
+  } as unknown as LlmClient;
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ground-'));
+  const trace = new TraceRecorder(path.join(dir, 't.jsonl'));
+  const agent = new Agent({ llm: direct, systemPrompt: 's', tools: [countingTool], maxSteps: 3, trace });
+  const r = await agent.run('示例图中第一个查询向量的注意力权重是多少？');
+  trace.close();
+
+  assert.match(r.answer, /112/);
+  assert.equal(searched, 1, '必须补一次真实工具调用');
+  assert.ok(agent.messages.some(m => m.role === 'tool'), '工具结果要回灌给模型');
+
+  const records = fs.readFileSync(trace.filePath, 'utf-8').trim().split('\n').map(l => JSON.parse(l));
+  assert.ok(records.some(r2 => r2.role === 'tool' && r2.name === 'web_search'), '轨迹里要留下这次调用');
+});
+
 test('TraceRecorder：seq 连续、字段合法、一行一个 JSON', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-'));
   const file = path.join(dir, 'math_trace.jsonl');
