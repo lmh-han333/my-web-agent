@@ -3,10 +3,60 @@ import { test } from 'node:test';
 import {
   ZHIHU_COUNT_FIELDS,
   createZhihuMemberAdapter,
+  renderWeiboStatus,
   renderZhihuMember,
   shanghaiNow,
+  weiboImageUrl,
+  weiboStatusId,
   zhihuMemberToken,
 } from '../src/web/site-adapters.js';
+
+test('weiboStatusId: 认出搜索结果里的状态链接', () => {
+  assert.equal(weiboStatusId('https://weibo.com/2/detail/5376109107480845'), '5376109107480845');
+  assert.equal(weiboStatusId('https://weibo.com/detail/5376109107480845'), '5376109107480845');
+  assert.equal(weiboStatusId('https://weibo.com/5999816956/O5h4XbYqA'), 'O5h4XbYqA');
+  assert.equal(weiboStatusId('https://m.weibo.cn/detail/5376109107480845'), '5376109107480845');
+  assert.equal(weiboStatusId('https://m.weibo.cn/status/O5h4XbYqA'), 'O5h4XbYqA');
+  // 模型常自己猜接口地址，认出来才能替它补 cookie
+  assert.equal(weiboStatusId('https://m.weibo.cn/api/statuses/show?id=5339379767445197'), '5339379767445197');
+  assert.equal(weiboStatusId('https://weibo.com/ajax/statuses/show?id=5339379767445197'), '5339379767445197');
+});
+
+test('weiboStatusId: 主页与无关链接返回 null', () => {
+  assert.equal(weiboStatusId('https://weibo.com/u/5999816956'), null);
+  assert.equal(weiboStatusId('https://weibo.com/n/BLE%E6%AF%94%E4%B9%90'), null);
+  assert.equal(weiboStatusId('https://weibo.com/'), null);
+  assert.equal(weiboStatusId('https://s.weibo.com/weibo?q=%23%E6%A6%9C%E5%8D%95%23'), null);
+  assert.equal(weiboStatusId('https://weibo.com.evil.test/detail/123456789'), null);
+  assert.equal(weiboStatusId('not a url'), null);
+});
+
+test('renderWeiboStatus: 正文与配图都交出来，并点明下一步抓图', () => {
+  const out = renderWeiboStatus({
+    created_at: 'Mon Oct 02 12:00:00 +0800 2026',
+    text_raw: '2026年9月互动榜来啦，名次见配图。',
+    user: { screen_name: '某某官方' },
+    pic_ids: ['006abc', '006def'],
+  });
+
+  assert.match(out, /某某官方/);
+  assert.match(out, /2026年9月互动榜/);
+  assert.match(out, new RegExp(weiboImageUrl('006abc').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(out, /再调用一次 web_fetch/, '必须提示对图片地址再抓一次');
+  assert.equal((out.match(/\[图片:/g) ?? []).length, 2);
+});
+
+test('renderWeiboStatus: 转发内容与长微博提示', () => {
+  const out = renderWeiboStatus({
+    text_raw: '转发微博',
+    user: { screen_name: 'A' },
+    isLongText: true,
+    retweeted_status: { text_raw: '榜单正文在配图里', user: { screen_name: 'B' }, pic_ids: ['007xyz'] },
+  });
+  assert.match(out, /转发自「B」/);
+  assert.match(out, /007xyz/);
+  assert.match(out, /长微博/);
+});
 
 test('zhihuMemberToken: 识别用户主页并取出 token', () => {
   assert.equal(zhihuMemberToken('https://www.zhihu.com/people/marrymea'), 'marrymea');

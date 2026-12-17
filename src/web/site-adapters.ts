@@ -170,5 +170,191 @@ export function createZhihuMemberAdapter(): SiteAdapter {
 
 /** 当前内置的适配器列表 */
 export function defaultSiteAdapters(): SiteAdapter[] {
-  return [createZhihuMemberAdapter()];
+  return [createZhihuMemberAdapter(), createWeiboStatusAdapter()];
+}
+
+// ============ 微博单条状态 ============
+
+const WEIBO_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+
+/**
+ * 从微博链接里取状态 id。
+ *
+ * 认这几种（搜索结果与模型自己猜的地址里实际出现的形态）：
+ *   - weibo.com/2/detail/5376109107480845
+ *   - weibo.com/detail/<id>、weibo.com/<uid>/<id>
+ *   - m.weibo.cn/detail/<id>、m.weibo.cn/status/<id>
+ *   - m.weibo.cn/api/statuses/show?id=<id>、weibo.com/ajax/statuses/show?id=<id>
+ *     （模型常直接猜接口；认出来就由适配器补齐 cookie，否则原样抓必 403）
+ * 主页 /u/<uid>、/n/<昵称> 不是状态，返回 null。
+ */
+export function weiboStatusId(rawUrl: string): string | null {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (!/(^|\.)weibo\.(com|cn)$/i.test(u.hostname)) return null;
+
+  // 接口形态：id 在查询串里
+  if (/(?:^|\/)(?:api\/statuses\/show|ajax\/statuses\/show)$/i.test(u.pathname)) {
+    const q = u.searchParams.get('id') ?? '';
+    if (/^\d{6,}$/.test(q)) return q;
+  }
+
+  const m =
+    u.pathname.match(/^\/(?:\d+\/)?(?:detail|status)\/([A-Za-z0-9]{6,})\/?$/) ??
+    u.pathname.match(/^\/(?:u\/)?\d{5,}\/([A-Za-z0-9]{6,})\/?$/);
+  return m?.[1] ?? null;
+}
+
+/** 微博配图走 wx1.sinaimg.cn（大图），抓取时要带 Referer，http-fetch 里已按图床配好 */
+export function weiboImageUrl(picId: string): string {
+  return `https://wx1.sinaimg.cn/large/${picId}.jpg`;
+}
+
+/**
+ * 把状态 JSON 渲染成给模型读的文本。
+ *
+ * 关键是别丢图：微博的"互动榜""获奖名单""中奖公示"基本都以图片形式发布，
+ * 正文只有一句"详见配图"。所以这里把每张图都写成可再抓的地址，并直接把下一步说清楚。
+ */
+export function renderWeiboStatus(status: Record<string, unknown>, opts: { apiUrl?: string } = {}): string {
+  const user = (status.user ?? {}) as Record<string, unknown>;
+  const lines: string[] = [
+    `微博帖子（账号「${typeof user.screen_name === 'string' ? user.screen_name : '(未知)'}」，发布 ${String(status.created_at ?? '(未知)')}）`,
+    '来源：微博公开接口 ajax/statuses/show（网页 HTML 对未登录访客是 JS 空壳，正文和配图只能从接口取）',
+    '',
+  ];
+
+  const text = String(status.text_raw ?? status.text ?? '').trim();
+  lines.push(text ? `正文：${text}` : '正文：（接口没有返回文字）');
+
+  const pics = Array.isArray(status.pic_ids) ? status.pic_ids.map(String) : [];
+  if (pics.length) {
+    lines.push('', `配图 ${pics.length} 张：`);
+    pics.slice(0, 9).forEach((pid, i) => lines.push(`[图片: ${weiboImageUrl(pid)} 说明:微博配图${i + 1}]`));
+    lines.push('对上面任意图片地址再调用一次 web_fetch，就会返回图内文字。');
+  }
+
+  const rt = status.retweeted_status as Record<string, unknown> | undefined;
+  if (rt && typeof rt === 'object') {
+    const rtUser = (rt.user ?? {}) as Record<string, unknown>;
+    const rtText = String(rt.text_raw ?? rt.text ?? '').trim();
+    if (rtText) {
+      lines.push('', `转发自「${typeof rtUser.screen_name === 'string' ? rtUser.screen_name : '(未知)'}」：${rtText}`);
+    }
+    const rtPics = Array.isArray(rt.pic_ids) ? rt.pic_ids.map(String) : [];
+    rtPics.slice(0, 9).forEach((pid, i) => lines.push(`[图片: ${weiboImageUrl(pid)} 说明:转发配图${i + 1}]`));
+  }
+
+  if (status.isLongText === true) {
+    lines.push('', '（这是长微博，接口可能只给摘要；需要全文就再抓 longtext 接口，或直接用现有摘要作答）');
+  }
+  if (opts.apiUrl) lines.push('', `接口：${opts.apiUrl}`);
+  return lines.join('\n');
+}
+
+let weiboVisitorCache: { cookie: string; expireAt: number } | null = null;
+
+/**
+ * 换一份访客 cookie（SUB/SUBP）。
+ *
+ * 没有它，weibo.com/ajax/* 一律 403；有了它，单条状态接口就能正常返回 JSON。
+ * 这是微博对"未登录访客"的正常放行通道，不涉及任何账号凭据。
+ */
+async function weiboVisitorCookie(timeoutMs: number): Promise<string> {
+  const now = Date.now();
+  if (weiboVisitorCache && weiboVisitorCache.expireAt > now) return weiboVisitorCache.cookie;
+
+  const fp = encodeURIComponent(JSON.stringify({ os: '1', browser: 'Chrome' }));
+  const gen = await fetch(`https://passport.weibo.com/visitor/genvisitor?cb=gen_callback&fp=${fp}`, {
+    headers: { 'User-Agent': WEIBO_UA },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const genBody = await gen.text();
+  const tid = /"tid":"([^"]+)"/.exec(genBody)?.[1];
+  if (!tid) return '';
+
+  const res = await fetch(
+    `https://passport.weibo.com/visitor/visitor?a=incarnate&t=${encodeURIComponent(tid)}&w=2&c=095&gc=&cb=cross_domain&from=weibo&_rand=${Math.random()}`,
+    { headers: { 'User-Agent': WEIBO_UA }, signal: AbortSignal.timeout(timeoutMs) },
+  );
+
+  const setCookies =
+    typeof (res.headers as { getSetCookie?: () => string[] }).getSetCookie === 'function'
+      ? (res.headers as { getSetCookie: () => string[] }).getSetCookie()
+      : [];
+  let cookie = setCookies
+    .map(c => c.split(';')[0])
+    .filter(p => /^(SUB|SUBP)=/.test(p))
+    .join('; ');
+
+  if (!cookie) {
+    // 有的节点只在响应体里回 sub/subp
+    const body = await res.text();
+    const sub = /"sub":"([^"]+)"/.exec(body)?.[1];
+    const subp = /"subp":"([^"]+)"/.exec(body)?.[1];
+    if (sub) cookie = `SUB=${sub}` + (subp ? `; SUBP=${subp}` : '');
+  }
+
+  if (!cookie) return '';
+  weiboVisitorCache = { cookie, expireAt: now + 30 * 60_000 };
+  return cookie;
+}
+
+/** 微博单条状态适配器：页面抓不动时改走公开接口，连配图地址一起还给模型 */
+export function createWeiboStatusAdapter(): SiteAdapter {
+  return {
+    id: 'weibo-status',
+
+    match(url: URL): boolean {
+      return weiboStatusId(url.toString()) !== null;
+    },
+
+    async read(url: URL, opts: { timeoutMs: number }): Promise<WebFetchResult | null> {
+      const id = weiboStatusId(url.toString());
+      if (!id) return null;
+
+      const cookie = await weiboVisitorCookie(opts.timeoutMs);
+      if (!cookie) return null;
+
+      const apiUrl = `https://weibo.com/ajax/statuses/show?id=${encodeURIComponent(id)}`;
+      const res = await fetch(apiUrl, {
+        headers: {
+          'User-Agent': WEIBO_UA,
+          Accept: 'application/json, text/plain, */*',
+          Referer: 'https://weibo.com/',
+          'Accept-Language': 'zh-CN,zh;q=0.9',
+          Cookie: cookie,
+        },
+        signal: AbortSignal.timeout(opts.timeoutMs),
+      });
+      if (!res.ok) return null;
+
+      const body = (await res.text()).slice(0, 300_000);
+      let json: Record<string, unknown>;
+      try {
+        json = JSON.parse(body) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+      // 失败响应形如 {"ok":0,"message":"该微博不存在"}，或压根没有正文
+      if (json.ok === 0) return null;
+      if (typeof json.text_raw !== 'string' && typeof json.text !== 'string') return null;
+
+      return {
+        url: url.toString(),
+        finalUrl: apiUrl,
+        status: res.status,
+        contentType: 'application/json',
+        title: `微博 ${String((json.user as Record<string, unknown> | undefined)?.screen_name ?? id)}`,
+        content: renderWeiboStatus(json, { apiUrl }),
+        truncated: body.length >= 300_000,
+        bytes: body.length,
+      };
+    },
+  };
 }

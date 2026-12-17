@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { createHttpFetchProvider, describeOcr } from '../src/web/providers/http-fetch.js';
+import { createHttpFetchProvider, describeOcr, refererFor } from '../src/web/providers/http-fetch.js';
 
 /** 本地起一个 http 服务，覆盖 utf-8 / gbk / 二进制 / 重定向 四种情况 */
 async function startServer(): Promise<{ base: string; close: () => Promise<void> }> {
@@ -144,4 +144,18 @@ test('http-fetch：非 2xx 直接报错', async t => {
   t.after(() => srv.close());
 
   await assert.rejects(() => createHttpFetchProvider().fetch({ url: `${srv.base}/missing` }), /HTTP 404/);
+});
+
+test('http-fetch：图床防盗链按域名补 Referer，普通站点不受影响', () => {
+  // 不带 Referer 的图床一律 403，带上站点首页就是正常图片
+  assert.deepEqual(refererFor('https://wx1.sinaimg.cn/large/006abc.jpg'), { Referer: 'https://weibo.com/' });
+  assert.deepEqual(refererFor('https://wx4.sinaimg.cn/orj360/006abc.jpg'), { Referer: 'https://weibo.com/' });
+  assert.deepEqual(refererFor('https://pic1.zhimg.com/v2-abc.jpg'), { Referer: 'https://www.zhihu.com/' });
+  assert.deepEqual(refererFor('https://p3-sign.douyinpic.com/abc.jpg'), { Referer: 'https://www.douyin.com/' });
+
+  // 普通网页、以及想冒充的域名都不加
+  assert.deepEqual(refererFor('https://www.zhanjiang.gov.cn/zwgk/gsgg/index.html'), {});
+  assert.deepEqual(refererFor('https://example.com/a.jpg'), {});
+  assert.deepEqual(refererFor('https://sinaimg.cn.evil.test/a.jpg'), {});
+  assert.deepEqual(refererFor('not a url'), {});
 });

@@ -81,6 +81,15 @@ interface SiteAdapter {
 
 除了 `web_fetch`，`web_search` 也会顺手回填：如果检索结果（或摘要正文里出现的链接）命中适配器，就把读数直接附在检索结果前面，避免模型「懒得再抓一次网页」而退回用旧统计外推。
 
+第二个内置适配器是 `weibo-status`，解决的是「正文只在图里」这一类题：
+
+- 微博帖子页对未登录访客只返回一个 JS 空壳，`m.weibo.cn` 全系接口返回 432。但 `weibo.com/ajax/statuses/show?id=` 只要带上**访客 cookie**（`passport.weibo.com/visitor/genvisitor` → `visitor?a=incarnate` 换来的 `SUB/SUBP`，不涉及任何账号凭据）就返回完整 JSON。
+- 适配器把 JSON 渲染成「账号 + 发布时间 + 正文 + 配图地址」，并把 `pic_ids` 逐个写成 `https://wx1.sinaimg.cn/large/{id}.jpg`，末尾直接告诉模型「对图片地址再抓一次就有图内文字」。微博的互动榜、获奖名单基本都是这么发的。
+- 同时兼容模型自己猜出来的接口地址（`m.weibo.cn/api/statuses/show?id=`、`weibo.com/ajax/statuses/show?id=`），认出来就替它补齐 cookie，避免它撞一次 403 就断定「抓取受限」。
+- 图床有防盗链：`sinaimg.cn` 不带 `Referer` 回 403（238 字节的错误页），带上 `Referer: https://weibo.com/` 就是 90KB 的原图。`http-fetch` 里按**图床域名**统一补 Referer（`sinaimg`/`zhimg`/`douyinpic` 等），普通站点不受影响。
+
+实测：给定一条微博链接，agent 3 次工具调用（1 次抓帖 + 2 次抓图）后读出了配图里的两款狗粮配方对比。
+
 **3. DSH 风格的预设化插件**
 
 `PresetContainer` 复刻了 Cordis 的核心机制：插件用 `inject` 声明依赖，容器加载前先递归加载依赖插件，再检查上下文中对应 key 是否存在，并带环检测。

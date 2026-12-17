@@ -44,6 +44,7 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
           'User-Agent': userAgent,
           Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
           'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          ...refererFor(target),
         },
         signal: AbortSignal.timeout(req.timeoutMs ?? timeoutMs),
       });
@@ -170,6 +171,32 @@ function withTail(text: string, maxChars: number): string {
     `\n\n…（中间省略 ${omitted} 字）…\n\n` +
     text.slice(text.length - tailLen)
   );
+}
+
+/**
+ * 图床防盗链：这些 CDN 不带 Referer 直接 403，带上站点首页就 200。
+ * 实测（bench 复盘）：微博的榜单图在 wx1.sinaimg.cn，没 Referer 拿回 238 字节的 403 页面，
+ * 于是模型以为"图打不开"就放弃了；带上 Referer: https://weibo.com/ 立刻是 90KB 的 JPEG。
+ * 只对图片域名加，不影响普通网页抓取。
+ */
+const REFERER_RULES: Array<{ host: RegExp; referer: string }> = [
+  { host: /(^|\.)sinaimg\.cn$/i, referer: 'https://weibo.com/' },
+  { host: /(^|\.)weibo\.cn$/i, referer: 'https://weibo.com/' },
+  { host: /(^|\.)(zhimg\.com|zhihu\.com)$/i, referer: 'https://www.zhihu.com/' },
+  { host: /(^|\.)(douyinpic\.com|douyinstatic\.com|byteimg\.com)$/i, referer: 'https://www.douyin.com/' },
+];
+
+export function refererFor(target: string): Record<string, string> {
+  let host = '';
+  try {
+    host = new URL(target).hostname;
+  } catch {
+    return {};
+  }
+  for (const rule of REFERER_RULES) {
+    if (rule.host.test(host)) return { Referer: rule.referer };
+  }
+  return {};
 }
 
 /**
