@@ -43,6 +43,19 @@ test('looksLikeScratchpad：中文「下一步计划」也算草稿', () => {
   assert.equal(looksLikeScratchpad('答案是 2009-09-05，1 号钟和 3 号钟共用 1 号钟架，Layout 2.X1。'), false);
 });
 
+test('looksLikeScratchpad：英文「要不要再搜一次」也判草稿', () => {
+  // 实测 ws-5E1453 交的原话（答案 3% 其实已在抓回的正文里）
+  assert.equal(looksLikeScratchpad('Try again? Or search for "broad filter" percentage.'), true);
+  assert.equal(looksLikeScratchpad('Maybe I should search for the percentage instead.'), true);
+  assert.equal(looksLikeScratchpad('Could not find the number on that page. Try again?'), true);
+  assert.equal(looksLikeScratchpad('Let me try the PDF version.'), true);
+
+  // 英文题的正常短答案不受影响
+  assert.equal(looksLikeScratchpad('3% of tokens.'), false);
+  assert.equal(looksLikeScratchpad('Military training.'), false);
+  assert.equal(looksLikeScratchpad('Sustainable fishery.'), false);
+});
+
 test('pickAnswer：content 优先，空则从思维链末尾取', () => {
   assert.equal(pickAnswer('结论：42', 'thinking...'), '结论：42');
   const salvaged = pickAnswer('', '第一行\n第二行\n第三行');

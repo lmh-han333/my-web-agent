@@ -95,13 +95,18 @@ export function createWebFetchTool(web: WebService, opts: { maxChars?: number } 
           '抓取指定 URL 并转成纯文本（自动识别 gbk/utf-8 编码、跟随重定向、去掉脚本样式）。' +
           '若 URL 本身就是图片，会自动做本地 OCR 返回识别出的文字；' +
           '页面里出现的图片会以「[图片: 地址]」标注，需要图中的榜单/图表内容时再对这些地址调用一次 web_fetch。' +
-          '设 links=true 时不返回正文，只列出页面上的链接（翻页、找栏目入口用，别去猜 list2.htm 这类序号地址）。',
+          '设 links=true 时不返回正文，只列出页面上的链接（翻页、找栏目入口用，别去猜 list2.htm 这类序号地址）。' +
+          '设 find="几个词" 时只要正文里命中该词处的上下文——长文章里找一个具体数字/句子，用它比调大 max_chars 更省时。',
         parameters: {
           type: 'object',
           properties: {
             url: { type: 'string', description: '完整 URL，必须以 http:// 或 https:// 开头' },
             max_chars: { type: 'number', description: '返回正文的最大字符数，默认 6000' },
             links: { type: 'boolean', description: '只要页面链接列表（翻页/子栏目），不要正文' },
+            find: {
+              type: 'string',
+              description: '在正文里按关键词取片段：只返回到命中处的上下文（例：find="broad filter"）。长页面找具体数字用它，别反复调大 max_chars',
+            },
           },
           required: ['url'],
         },
@@ -113,8 +118,11 @@ export function createWebFetchTool(web: WebService, opts: { maxChars?: number } 
       if (!url) return 'web_fetch 失败：url 不能为空';
 
       const links = args.links === true || args.links === 'true';
+      const find = typeof args.find === 'string' ? args.find.trim() : '';
       const want = clamp(Number(args.max_chars ?? returnCap), 500, 20000);
-      const r = await web.fetch({ url, maxChars: want, links, timeoutMs: 10_000 });
+      // 慢站（实测有整页下载要 19~31 秒的博客）给足单次窗口，provider 内部对超时自动重试一次；
+      // 15s × 2 是上限，既够等冷启动，也不至于在被封锁的站点上把预算耗光
+      const r = await web.fetch({ url, maxChars: want, links, find: find || undefined, timeoutMs: 15_000 });
 
       const header = [
         `URL: ${r.finalUrl}${r.finalUrl !== url ? `（原始: ${url}）` : ''}`,

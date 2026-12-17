@@ -66,6 +66,10 @@ export interface WebFetchRequest {
   maxChars?: number;
   /** 只列出页面里的链接（翻页、找子栏目入口用），不返回正文 */
   links?: boolean;
+  /** 在正文里按关键词取片段（长文档里定位某个数字/句子），只回命中处上下文 */
+  find?: string;
+  /** find 的上下文半径（字符），默认 500 */
+  findWindow?: number;
 }
 
 export interface WebFetchResult {

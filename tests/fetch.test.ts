@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { createHttpFetchProvider, describeOcr, refererFor } from '../src/web/providers/http-fetch.js';
+import { createHttpFetchProvider, describeOcr, findWindows, refererFor } from '../src/web/providers/http-fetch.js';
 
 /** 本地起一个 http 服务，覆盖 utf-8 / gbk / 二进制 / 重定向 四种情况 */
 async function startServer(): Promise<{ base: string; close: () => Promise<void> }> {
@@ -35,6 +35,18 @@ async function startServer(): Promise<{ base: string; close: () => Promise<void>
       // 非图片的二进制：PDF、压缩包之类，没有可读文本也没有可识别文字
       res.writeHead(200, { 'Content-Type': 'application/pdf' });
       res.end(Buffer.from([0x25, 0x50, 0x44, 0x46]));
+      return;
+    }
+
+    if (url.startsWith('/long')) {
+      // 长文：前后各铺一大段填充，模拟"答案埋在 4 万字处"的博文
+      const filler = '这一段是完全无关的填充内容。'.repeat(300);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        `<html><head><title>长文</title></head><body><p>${filler}</p>` +
+          `<p>the broad filter favors recall (3% of tokens) at the cost of benign docs.</p>` +
+          `<p>${filler}</p></body></html>`,
+      );
       return;
     }
 
@@ -137,6 +149,38 @@ test('http-fetch：超长正文会被截断，但保留结尾片段', async t =>
   // 头尾都留：开头 maxChars-tail，结尾 tail（题目要的"更新时间/更新日志"常在页面靠后）
   assert.ok(r.content.includes('省略'), '中间要有省略标记，模型才知道是截断不是缺失');
   assert.ok(r.content.length > 5, '结尾片段也要带出来');
+});
+
+test('findWindows：长文按关键词取命中处上下文', () => {
+  const filler = '无关内容。'.repeat(400);
+  const text = `${filler}the broad filter favors recall (3% of tokens), removing benign docs.${filler}`;
+
+  const r = findWindows(text, 'broad filter', { window: 100 });
+  assert.ok(r, '整串命中要能取到');
+  assert.equal(r.hits, 1);
+  assert.match(r.windows[0], /3% of tokens/);
+  assert.ok(r.windows[0].length < text.length, '只回片段，不回整页');
+
+  // 整串找不到时退化成逐词，避免模型因为空格/大小写差异被判「页面没有」
+  const loose = findWindows(text, 'Broad Filter recall');
+  assert.ok(loose && loose.hits >= 1);
+
+  assert.equal(findWindows(text, '完全不存在的东西'), null);
+  assert.equal(findWindows(text, ''), null);
+});
+
+test('http-fetch：find 命中时只回上下文，未命中时明确说没命中', async t => {
+  const srv = await startServer();
+  t.after(() => srv.close());
+
+  const hit = await createHttpFetchProvider().fetch({ url: `${srv.base}/long`, find: 'broad filter' });
+  assert.match(hit.content, /命中 1 处/);
+  assert.match(hit.content, /3% of tokens/);
+  assert.ok(hit.content.length < 1_600, `只回命中处上下文，别把长文整页塞回来（实际 ${hit.content.length} 字）`);
+
+  const miss = await createHttpFetchProvider().fetch({ url: `${srv.base}/long`, find: '不存在的词' });
+  assert.match(miss.content, /全文未命中/);
+  assert.match(miss.content, /填充内容/, '未命中时仍给开头，让模型自己判断页面对不对');
 });
 
 test('http-fetch：非 2xx 直接报错', async t => {

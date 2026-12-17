@@ -37,17 +37,37 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
 
     async fetch(req: WebFetchRequest): Promise<WebFetchResult> {
       const target = parseHttpUrl(req.url);
+      const perTry = req.timeoutMs ?? timeoutMs;
 
-      const res = await fetch(target, {
-        redirect: 'follow',
-        headers: {
-          'User-Agent': userAgent,
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
-          'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-          ...refererFor(target),
-        },
-        signal: AbortSignal.timeout(req.timeoutMs ?? timeoutMs),
-      });
+      // 慢站重试：实测某个 102KB 的博文下载要 31 秒，默认窗口会直接超时；
+      // 而同一次运行里同样的地址有时 8 秒就回来了 —— 这种抖动重试一次往往就过。
+      // 只在明确是"超时"时重试，其它错误（404/证书/被拒）立刻抛，别浪费时间。
+      let res: Awaited<ReturnType<typeof fetch>> | null = null;
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          res = await fetch(target, {
+            redirect: 'follow',
+            headers: {
+              'User-Agent': userAgent,
+              Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
+              'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+              ...refererFor(target),
+            },
+            signal: AbortSignal.timeout(perTry),
+          });
+          break;
+        } catch (e) {
+          lastErr = e;
+          const aborted =
+            (e as Error).name === 'AbortError' ||
+            /aborted|timeout|TIMED_OUT|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT/i.test(
+              `${(e as Error).message} ${(e as { code?: string }).code ?? ''}`,
+            );
+          if (!aborted) throw e;
+        }
+      }
+      if (!res) throw lastErr;
 
       const contentType = res.headers.get('content-type') ?? '';
       const finalUrl = res.url || target;
@@ -112,6 +132,40 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
           bytes: buf.byteLength,
         };
       }
+      // 按关键词取片段：长文档里定位某个数字/句子，只回命中处上下文
+      if (req.find && req.find.trim()) {
+        const found = findWindows(text, req.find, { window: req.findWindow });
+        if (found) {
+          return {
+            url: req.url,
+            finalUrl,
+            status: res.status,
+            contentType,
+            title,
+            content:
+              `【关键词「${req.find.trim()}」在正文命中 ${found.hits} 处，下面是命中处上下文】\n` +
+              found.windows.map((w, i) => `--- 命中 ${i + 1} ---\n${w}`).join('\n\n'),
+            truncated: false,
+            bytes: buf.byteLength,
+          };
+        }
+        // 没命中：明确说"没找到"，而不是让模型以为整页都没有内容
+        const head = text.length > 1_200 ? `${text.slice(0, 1_200)}\n…（后略）` : text;
+        return {
+          url: req.url,
+          finalUrl,
+          status: res.status,
+          contentType,
+          title,
+          content:
+            `【关键词「${req.find.trim()}」全文未命中（正文共 ${text.length} 字）】` +
+            '换一个更短、更常见的词再调用一次 find；也可以直接看下面的开头片段判断页面是不是对的那一页。\n\n' +
+            head,
+          truncated: text.length > 1_200,
+          bytes: buf.byteLength,
+        };
+      }
+
       return {
         url: req.url,
         finalUrl,
@@ -152,6 +206,63 @@ function withFollowUps(html: string, base: string, body: string): string {
     '\n\n【可跟进的链接】页面正文可能只是节选，完整记录/明细常挂在这些入口后面：\n' +
     picked.map((l, i) => `${i + 1}. ${l.text} → ${l.url}`).join('\n')
   );
+}
+
+/**
+ * 长页面里按关键词取片段。
+ *
+ * 为什么需要：一篇 74,000 字的博文里，题目要的那句话（"broad filter favors recall (3% of tokens)"）
+ * 可能落在 40,000 字处；模型只能看到前 8,000 字，就会说"页面上没有这个数字"，
+ * 然后不断调大 max_chars 反复重抓——每次都是一整页下载，遇上慢站（实测该页下载 31 秒）就超时，
+ * Token 和时间全烧在重复下载上。给定关键词后只回命中处的上下文，一次就够。
+ *
+ * 返回 null 表示没有命中，调用方据此告诉模型"换个词再找"，而不是让它误判"页面里没有"。
+ */
+export function findWindows(
+  text: string,
+  needle: string,
+  opts: { window?: number; limit?: number } = {},
+): { hits: number; windows: string[] } | null {
+  const q = (needle ?? '').trim();
+  if (!q) return null;
+
+  const window = Math.max(120, Math.min(1_200, opts.window ?? 500));
+  const limit = Math.max(1, Math.min(12, opts.limit ?? 6));
+  const hay = text.toLowerCase();
+
+  // 整串先找；整串找不到就退化成"所有词都出现"的逐词定位
+  let positions: number[] = [];
+  const whole = q.toLowerCase();
+  for (let i = hay.indexOf(whole); i !== -1 && positions.length < limit * 4; i = hay.indexOf(whole, i + whole.length)) {
+    positions.push(i);
+  }
+  if (!positions.length) {
+    const terms = whole.split(/[\s,，、;；/]+/).filter(w => w.length >= 2);
+    if (terms.length < 2) return null;
+    const chosen = terms.find(w => hay.includes(w));
+    if (!chosen) return null;
+    for (let i = hay.indexOf(chosen); i !== -1 && positions.length < limit * 4; i = hay.indexOf(chosen, i + chosen.length)) {
+      positions.push(i);
+    }
+  }
+  if (!positions.length) return null;
+
+  // 命中处挨得很近就合并，避免同一段话重复回传
+  const windows: string[] = [];
+  let lastEnd = -1;
+  for (const p of positions) {
+    if (windows.length >= limit) break;
+    const start = Math.max(0, p - window);
+    const end = Math.min(text.length, p + q.length + window);
+    if (start <= lastEnd) {
+      windows[windows.length - 1] = text.slice(Math.max(0, p - window), end);
+    } else {
+      windows.push(text.slice(start, end));
+    }
+    lastEnd = end;
+  }
+
+  return { hits: positions.length, windows };
 }
 
 /**

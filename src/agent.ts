@@ -542,6 +542,16 @@ export function looksLikeScratchpad(text: string): boolean {
       t,
     );
 
+  // 「要不要再试一次 / 换个词搜」这类英文独白也是草稿，而不是结论。
+  // 实测（bench 复盘）ws-5E1453 交的就是：`Try again? Or search for "broad filter" percentage.`
+  // —— 42 个字母、0 个数字，答案比例其实已经在抓回的正文里，它却把"下一步该搜什么"交了。
+  const englishMeta =
+    /\b(try again|or search for|search for .{0,30}(instead|percentage)|should (also )?search|need to search|we could try|let me try|i'?ll try|can'?t find|cannot find|couldn'?t find|no results?)\b/i;
+  if (englishMeta.test(t) && asciiRatio > 0.5) return true;
+
+  // 短句 + 以问号收尾 + 几乎没中文：是在自问，不是在回答
+  if (asciiRatio > 0.85 && /\?\s*["'”’]?\s*$/.test(t) && letters >= 15) return true;
+
   // 长英文 + 大量问号/破折号式自我质询，且几乎没有中文
   if (asciiRatio > 0.85 && letters > 40) return true;
   if (monologue && asciiRatio > 0.5) return true;
