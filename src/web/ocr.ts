@@ -25,10 +25,10 @@ import path from 'node:path';
 /** 默认只挂中文模型（数字/英文代号 chi_sim 也能认），双语用环境变量覆盖 */
 const LANGS = process.env.OCR_LANGS ?? 'chi_sim';
 const MAX_CHARS = Number(process.env.OCR_MAX_CHARS ?? 6_000);
-/** 单张图的时间预算 */
-const DEFAULT_TIMEOUT_MS = Number(process.env.OCR_TIMEOUT_MS ?? 30_000);
+/** 单张图的时间预算：整题只有 48s，一张图最多给 18s（本机 10~17s 是常态） */
+const DEFAULT_TIMEOUT_MS = Number(process.env.OCR_TIMEOUT_MS ?? 18_000);
 /** 一个进程（一道题）里 OCR 总共能花的时间：图多的题要留给后面的推理 */
-const TOTAL_BUDGET_MS = Number(process.env.OCR_TOTAL_MS ?? 40_000);
+const TOTAL_BUDGET_MS = Number(process.env.OCR_TOTAL_MS ?? 24_000);
 /** 缓存条数：一道题最多看几张图，多了没意义 */
 const CACHE_MAX = 8;
 

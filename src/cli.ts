@@ -243,9 +243,10 @@ async function main(): Promise<void> {
   }
 
   const { baseUrl, key, prompt } = parsed;
-  // 单题时间预算。平台的预检只给 60s，正式题 180s，所以默认取 55s：
-  // 既能在预检里安全收尾，也远大于实测的单题耗时（13~33s）。
-  const budgetMs = Number(process.env.AGENT_BUDGET_MS ?? 55_000);
+  // 单题时间预算。平台的预检只给 60s、正式题 180s，同一份 .env 要同时满足两边，
+  // 所以按「预检的 60s」定标：整题必须在这条线之前把结果交出去。
+  // 48s 软预算 + 10s 硬尾巴 = 58s 封顶，比 60s 留 2s 给平台收进程。
+  const budgetMs = Number(process.env.AGENT_BUDGET_MS ?? 48_000);
   const startedAt = Date.now();
   const deadline = startedAt + budgetMs;
   // 预算分两段：前段允许检索，后段只允许作答。
@@ -255,8 +256,8 @@ async function main(): Promise<void> {
   // 这时把工具收走只会逼它交出「先试 list.htm」这种计划稿，所以检索段略放宽。
   const toolDeadline = startedAt + Math.round(budgetMs * 0.55);
   // 硬上限：慢工具（主要是图片 OCR，本机 CPU 一次要 10~17s）可以给模型补时间，
-  // 但整题不超过 budget + 13s，避免踩到平台的单题时限。
-  const hardDeadline = startedAt + budgetMs + 13_000;
+  // 但整题不超过 budget + 10s——预检只给 60s，超了平台先杀进程，整题记 0 分。
+  const hardDeadline = startedAt + budgetMs + 10_000;
 
   const config = loadConfig();
   const dispatcher = buildDispatcher();
