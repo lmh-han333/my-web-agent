@@ -1,6 +1,7 @@
 import { fetch } from 'undici';
 import type { SiteAdapter, WebFetchResult } from './types.js';
 import { sessionCookieFor } from './providers/http-fetch.js';
+import { ocrImageWithStatus } from './ocr.js';
 
 /**
  * 站点适配器：有些站点的页面被反爬挡住（403 / 登录墙），但它的公开 API 仍可读。
@@ -310,12 +311,85 @@ export function weiboImageUrl(picId: string): string {
 }
 
 /**
+ * 榜单/名单类帖子的正文指示词。
+ *
+ * 这类帖子的关键信息（第几名是谁、多少条、多少比例）几乎都画在配图里，
+ * 正文只有一句"榜单如下""详见配图"。命中就把配图 OCR 一遍直接给模型。
+ */
+const WEIBO_LIST_HINT =
+  /榜单|排行|排名|名单|公示|获奖|中奖|如下|前\s*[0-9一二三四五六七八九十]+\s*名|top\s*[0-9]/i;
+
+/**
+ * 取一张微博配图。
+ *
+ * 优先 orj1080（等比缩到 1080 宽）：OCR 够用、体积只有原图三分之一，识别也更快；
+ * 拿到占位图（微博对失效/越权图片回几百字节的 GIF）再退回 large 原图。
+ */
+async function fetchWeiboPicture(picId: string, timeoutMs: number): Promise<Buffer | null> {
+  for (const variant of ['orj1080', 'large']) {
+    try {
+      const res = await fetch(`https://wx1.sinaimg.cn/${variant}/${picId}.jpg`, {
+        headers: { 'User-Agent': WEIBO_UA, Referer: 'https://weibo.com/' },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) continue;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 8_000) return buf;
+    } catch {
+      /* 换下一个尺寸变体 */
+    }
+  }
+  return null;
+}
+
+/**
+ * 给“信息画在图里”的榜单帖补一次图内文字识别，结果直接拼进正文。
+ *
+ * 为什么不让模型自己复制图片地址再抓：pic_ids 是 30 多位随机串，实测模型
+ * 转写时会把 I/l/1、7/Z 这类形近字符抄错，抓回来是占位图，还白烧几十秒。
+ * 由代码取图 + OCR，模型只读文本，这条链路对任何榜单类题目都成立。
+ *
+ * 选哪条帖子：命中指示词的帖子里取发布时间最新的一条——榜单是按月/按期发布的，
+ * 问题问的通常就是最近一期，越新的越可能就是要找的那条。
+ */
+async function attachListPictureText(posts: WeiboPost[], budgetMs: number): Promise<void> {
+  const target = posts
+    .filter(p => (p.picIds?.length ?? 0) > 0 && WEIBO_LIST_HINT.test(p.text))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  if (!target?.picIds?.length) return;
+
+  const startedAt = Date.now();
+  for (const picId of target.picIds.slice(0, 2)) {
+    const left = budgetMs - (Date.now() - startedAt);
+    if (left < 9_000) break;
+    const buf = await fetchWeiboPicture(picId, Math.min(left, 12_000));
+    if (!buf) continue;
+    const r = await ocrImageWithStatus(buf, { timeoutMs: Math.min(left, 15_000) });
+    if (r.status === 'ok' && r.text) {
+      target.picText = r.text.slice(0, 2_500);
+      return;
+    }
+  }
+}
+
+/** 把 OCR 文本缩进后嵌进渲染结果 */
+function indentBlock(text: string, prefix = '    '): string {
+  return text
+    .split('\n')
+    .map(line => `${prefix}${line}`)
+    .join('\n');
+}
+
+/**
  * 把状态 JSON 渲染成给模型读的文本。
  *
  * 关键是别丢图：微博的"互动榜""获奖名单""中奖公示"基本都以图片形式发布，
  * 正文只有一句"详见配图"。所以这里把每张图都写成可再抓的地址，并直接把下一步说清楚。
  */
-export function renderWeiboStatus(status: Record<string, unknown>, opts: { apiUrl?: string } = {}): string {
+export function renderWeiboStatus(
+  status: Record<string, unknown>,
+  opts: { apiUrl?: string; picText?: string } = {},
+): string {
   const user = (status.user ?? {}) as Record<string, unknown>;
   const lines: string[] = [
     `微博帖子（账号「${typeof user.screen_name === 'string' ? user.screen_name : '(未知)'}」，发布 ${String(status.created_at ?? '(未知)')}）`,
@@ -331,6 +405,9 @@ export function renderWeiboStatus(status: Record<string, unknown>, opts: { apiUr
     lines.push('', `配图 ${pics.length} 张：`);
     pics.slice(0, 9).forEach((pid, i) => lines.push(`[图片: ${weiboImageUrl(pid)} 说明:微博配图${i + 1}]`));
     lines.push('对上面任意图片地址再调用一次 web_fetch，就会返回图内文字。');
+  }
+  if (opts.picText) {
+    lines.push('', '[配图文字识别结果（OCR，可能有个别错字；名次和昵称按这里的原文读）]', indentBlock(opts.picText, ''));
   }
 
   const rt = status.retweeted_status as Record<string, unknown> | undefined;
@@ -439,13 +516,23 @@ export function createWeiboStatusAdapter(): SiteAdapter {
       if (json.ok === 0) return null;
       if (typeof json.text_raw !== 'string' && typeof json.text !== 'string') return null;
 
+      // 榜单类帖子的答案在配图里：这里顺手 OCR 一次，让模型直接读到文字
+      const probe: WeiboPost = {
+        createdAt: weiboDate(json.created_at),
+        mid: id,
+        text: String(json.text_raw ?? json.text ?? ''),
+        pics: (Array.isArray(json.pic_ids) ? json.pic_ids : []).map(p => weiboImageUrl(String(p))),
+        picIds: (Array.isArray(json.pic_ids) ? json.pic_ids : []).map(String),
+      };
+      await attachListPictureText([probe], WEIBO_OCR_BUDGET_MS);
+
       return {
         url: url.toString(),
         finalUrl: apiUrl,
         status: res.status,
         contentType: 'application/json',
         title: `微博 ${String((json.user as Record<string, unknown> | undefined)?.screen_name ?? id)}`,
-        content: renderWeiboStatus(json, { apiUrl }),
+        content: renderWeiboStatus(json, { apiUrl, picText: probe.picText }),
         truncated: body.length >= 300_000,
         bytes: body.length,
       };
@@ -531,6 +618,10 @@ export interface WeiboPost {
   mid: string;
   text: string;
   pics: string[];
+  /** 原始 pic_ids：代码据此取图做 OCR，不需要模型转写长随机串 */
+  picIds?: string[];
+  /** 榜首/名单类帖子的配图 OCR 结果，渲染时直接给模型读 */
+  picText?: string;
 }
 
 /**
@@ -558,9 +649,20 @@ export function renderWeiboTimeline(
     lines.push(`${p.createdAt} · mid=${p.mid}`);
     if (p.text) lines.push(`  正文：${p.text.slice(0, 220)}`);
     p.pics.slice(0, 9).forEach((url, i) => lines.push(`  [图片: ${url} 说明:配图${i + 1}]`));
+    if (p.picText) {
+      lines.push('  [配图文字识别结果（OCR，可能有个别错字；名次和昵称按这里的原文读）]');
+      lines.push(indentBlock(p.picText));
+    }
     lines.push('');
   }
-  lines.push('提示：榜单/名单/中奖公示这类内容基本只写在配图里，对配图地址再调用一次 web_fetch 就能拿到图内文字；');
+  const hasOcr = posts.some(p => p.picText);
+  if (hasOcr) {
+    lines.push('提示：标了「配图文字识别结果」的那条帖子，榜单名次与人名就在那段文字里，直接读它作答，不用再抓图；');
+  } else {
+    lines.push(
+      '提示：榜单/名单/中奖公示这类内容基本只写在配图里，对配图地址再调用一次 web_fetch 就能拿到图内文字；图片地址里的字母数字串必须整段原样复制，改一个字符就会抓到占位图；',
+    );
+  }
   lines.push(
     `要找更早的帖子，把 page 加一继续抓（当前已到第 ${startPage} 页，下一抓 page=${startPage + 1}），直到覆盖题目要的月份为止。`,
   );
@@ -629,6 +731,8 @@ async function resolveWeiboAccount(
 /** 时间线一次最多翻几页 / 总预算：翻太多页会把整题时间吃光 */
 const WEIBO_PROFILE_PAGES = 4;
 const WEIBO_PROFILE_BUDGET_MS = 15_000;
+/** 榜单帖配图 OCR 的预算：单张 1080 宽图实测 10~15s，留够一次就够 */
+const WEIBO_OCR_BUDGET_MS = 15_000;
 
 /** 微博账号主页适配器：主页 HTML 是空壳，改走时间线接口并把配图地址一起还给模型 */
 export function createWeiboProfileAdapter(): SiteAdapter {
@@ -691,6 +795,7 @@ export function createWeiboProfileAdapter(): SiteAdapter {
         for (const it of list) {
           const user = (it.user ?? {}) as Record<string, unknown>;
           if (!name && typeof user.screen_name === 'string') name = user.screen_name;
+          const picIds = Array.isArray(it.pic_ids) ? it.pic_ids.map(String) : [];
           posts.push({
             createdAt: weiboDate(it.created_at),
             mid: String(it.mid ?? it.id ?? ''),
@@ -698,12 +803,16 @@ export function createWeiboProfileAdapter(): SiteAdapter {
               .replace(/<[^>]+>/g, '')
               .replace(/\s+/g, ' ')
               .trim(),
-            pics: Array.isArray(it.pic_ids) ? it.pic_ids.map(pid => weiboImageUrl(String(pid))) : [],
+            pics: picIds.map(pid => weiboImageUrl(pid)),
+            picIds,
           });
         }
       }
 
       if (!posts.length) return null;
+
+      // 榜单类帖子的答案在配图里：翻完时间线就地 OCR 一次，模型直接读文字
+      await attachListPictureText(posts, WEIBO_OCR_BUDGET_MS);
 
       return {
         url: url.toString(),
