@@ -225,7 +225,7 @@ export class Agent {
           });
 
           const answer = pickAnswer(res.content, res.reasoning);
-          if (answer && !looksLikeScratchpad(answer)) {
+          if (answer && !looksLikeScratchpad(answer) && !isNonAnswer(answer)) {
             this.messages.push({ role: 'assistant', content: answer });
             this.trace?.assistant(answer);
             return { answer, steps: step + 1, timedOut: false };
@@ -247,6 +247,9 @@ export class Agent {
     }
 
     let salvaged = pickAnswer(lastContent, lastReasoning);
+    // 「Retry once.」「Timeout」「Error」这类是模型/网关吐出的一句话，不是答案：
+    // 实测 ws-693D0F 明明已经抓到榜单，最后就交了 "Retry once."，白丢一分。
+    if (salvaged && isNonAnswer(salvaged)) salvaged = '';
     if (salvaged && looksLikeScratchpad(salvaged)) {
       const condensed = await this.condenseIntoAnswer(lastReasoning || salvaged);
       // 压缩失败就不要交草稿：英文自我对话当答案，既是 0 分也是脏数据
@@ -311,7 +314,7 @@ export class Agent {
         );
 
         const text = (res.content ?? '').trim();
-        if (text && !looksLikeScratchpad(text)) return text.slice(0, 600);
+        if (text && !looksLikeScratchpad(text) && !isNonAnswer(text)) return text.slice(0, 600);
       } catch {
         // 换下一条话术
       }
@@ -498,6 +501,29 @@ export function pickAnswer(content: string, reasoning?: string): string {
     .trim();
 
   return tail.slice(0, 600);
+}
+
+/**
+ * 判断一段文本是不是「模型/网关的套话」，而不是答案。
+ *
+ * 实测：ws-693D0F 已经抓到榜单配图并识出了名次，收尾时模型却回了一句
+ * `Retry once.`，被当成答案交了，直接 0 分。这类文本的特征是「短、英文、
+ * 只有重试/超时/报错语义、没有任何事实名词或数字」，与真答案（哪怕很短，
+ * 比如英文机构名）靠「必须带有检索到的事实」区分——所以只在整句都长得像
+ * 提示语时才判否，不做长度一刀切。
+ */
+export function isNonAnswer(text: string): boolean {
+  const t = (text ?? '').trim().replace(/^["'“”]+|["'“”]+$/g, '');
+  if (!t) return true;
+  const letters = (t.match(/[A-Za-z]/g) ?? []).length;
+  const cjk = (t.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const digits = (t.match(/\d/g) ?? []).length;
+  // 有中文、有数字、或足够长的英文，都当正常答案放行
+  if (cjk > 0 || digits > 0) return false;
+  if (letters > 40) return false;
+  return /^(please\s+)?(retry|try)\b|retry once|timed?\s?out|timeout|rate limit|too many requests|internal error|service (unavailable|error)|bad gateway|network error|unknown error|no response|请求失败|服务(器)?错误|超时/i.test(
+    t,
+  );
 }
 
 /**

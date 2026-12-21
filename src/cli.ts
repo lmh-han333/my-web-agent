@@ -135,6 +135,8 @@ const SYSTEM_PROMPT = [
   '   或正文写的「9月榜单」才是这份榜单统计的月份；**发帖日期不是统计月份**，同一个月里常会先后发出上月榜和本月榜，',
   '   正文里的「本月」也往往指发帖时正在统计的那一个月。区间对不上的一律不能用来答题，哪怕它排在时间线更前面；',
   '   应当换同账号覆盖目标月份的另一个帖子（含下个月初补发的上月榜）再识别。',
+  '32. 同一个站点连续两次抓取失败（连接超时、403/404、返回空正文或只有 JS 外壳），就别再往这个站抓第三次；',
+  '   立刻改用搜索摘要里已有的信息作答，或换一个能打开的镜像/转载源。时间要花在还没试过的来源上。',
   '答案控制在 200 字以内：一句结论 + 两三句依据即可。',
 ].join('\n');
 
@@ -245,8 +247,9 @@ async function main(): Promise<void> {
   const { baseUrl, key, prompt } = parsed;
   // 单题时间预算。平台的预检只给 60s、正式题 180s，同一份 .env 要同时满足两边，
   // 所以按「预检的 60s」定标：整题必须在这条线之前把结果交出去。
-  // 48s 软预算 + 10s 硬尾巴 = 58s 封顶，比 60s 留 2s 给平台收进程。
-  const budgetMs = Number(process.env.AGENT_BUDGET_MS ?? 48_000);
+  // 实测：封顶 58s（软 48 + 硬 10）时预检稳过，但正式题里有 2 道慢题被看门狗截断，
+  // 交成占位符；把软预算挪回 54s、硬尾巴压到 4s，封顶还是 58s，时间留给模型而不是尾巴。
+  const budgetMs = Number(process.env.AGENT_BUDGET_MS ?? 54_000);
   const startedAt = Date.now();
   const deadline = startedAt + budgetMs;
   // 预算分两段：前段允许检索，后段只允许作答。
@@ -256,8 +259,8 @@ async function main(): Promise<void> {
   // 这时把工具收走只会逼它交出「先试 list.htm」这种计划稿，所以检索段略放宽。
   const toolDeadline = startedAt + Math.round(budgetMs * 0.55);
   // 硬上限：慢工具（主要是图片 OCR，本机 CPU 一次要 10~17s）可以给模型补时间，
-  // 但整题不超过 budget + 10s——预检只给 60s，超了平台先杀进程，整题记 0 分。
-  const hardDeadline = startedAt + budgetMs + 10_000;
+  // 但整题不超过 budget + 4s（默认 58s 封顶）——预检只给 60s，超了平台先杀进程，整题记 0 分。
+  const hardDeadline = startedAt + budgetMs + 4_000;
 
   const config = loadConfig();
   const dispatcher = buildDispatcher();
