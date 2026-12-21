@@ -279,20 +279,10 @@ async function main(): Promise<void> {
 
   // 看门狗：预检只给 60s，如果模型侧卡住（网络抖动、网关排队），平台会先杀进程，
   // 整道题直接记「超时」0 分。到点自己先交一份合法结果，至少让这题进评判。
-  const watchdog = setTimeout(() => {
-    process.stderr.write('[warn] 到达时间预算上限，强制提交当前结果\n');
-    // 兜底也交真实内容：只要模型已经产出过可用文本就交它，交占位符等于必错
-    const salvaged = peekAnswer();
-    emit({
-      answer: redact(salvaged || '（到达时间上限，未能给出完整结论）', [key]),
-      outputs: [...written.entries()].map(([rel, info]) => ({
-        path: rel,
-        content: describeFile(info.absPath, info.bytes),
-      })),
-      trace: trace.filePath,
-    });
-  }, Math.max(5_000, hardDeadline - startedAt - 2_000));
-  watchdog.unref?.();
+  // 交卷之前留 7s 做「最后一公里」：模型整轮没给出过结论时，用已抓到的片段逼一个答案，
+  // 交占位符是必 0 分（v2 第 10 轮 15 题里有 7 题是这样撞墙的），硬给一个还有机会。
+  let watchdog: NodeJS.Timeout | undefined;
+  let rescueAnswer: () => Promise<string> = async () => '';
 
   const models = await resolveModelCandidates(baseUrl, key, dispatcher);
   const llm = new LlmClient(
@@ -320,7 +310,7 @@ async function main(): Promise<void> {
     tools,
     maxSteps: 10,
     // 留 18s 给「强制收尾」：两次收尾请求 + 一次压缩，每次单独限时，
-    // 保证在看门狗（hardDeadline-2s）之前一定能把结论交出去；
+    // 保证在看门狗（hardDeadline-7s）之前一定能把结论交出去；
     // 留 15s 给收尾请求（每次单独限时 4~14s，失败还有证据压答案兜底）
     deadline: deadline - 15_000,
     toolDeadline,
@@ -328,6 +318,25 @@ async function main(): Promise<void> {
     trace,
   });
   peekAnswer = () => agent.peekAnswer();
+  rescueAnswer = () => agent.rescueAnswer(6_000);
+
+  watchdog = setTimeout(() => {
+    void (async () => {
+      process.stderr.write('[warn] 到达时间预算上限，强制提交当前结果\n');
+      // 兜底也交真实内容：模型已经产出过可用结论就直接交；一次都没有才去逼一个
+      let salvaged = peekAnswer();
+      if (!salvaged) salvaged = await rescueAnswer().catch(() => '');
+      emit({
+        answer: redact(salvaged || '（到达时间上限，未能给出完整结论）', [key]),
+        outputs: [...written.entries()].map(([rel, info]) => ({
+          path: rel,
+          content: describeFile(info.absPath, info.bytes),
+        })),
+        trace: trace.filePath,
+      });
+    })();
+  }, Math.max(5_000, hardDeadline - startedAt - 7_000));
+  watchdog.unref?.();
 
   trace.system(SYSTEM_PROMPT);
 
