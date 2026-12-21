@@ -320,6 +320,7 @@ export function refererFor(target: string): Record<string, string> {
  */
 const SESSION_COOKIE_RULES: Array<{ host: RegExp; env: string }> = [
   { host: /(^|\.)(weibo\.com|weibo\.cn)$/i, env: 'WEIBO_COOKIE' },
+  { host: /(^|\.)zhihu\.com$/i, env: 'ZHIHU_COOKIE' },
 ];
 
 export function sessionCookieFor(target: string): Record<string, string> {

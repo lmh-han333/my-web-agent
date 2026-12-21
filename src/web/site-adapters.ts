@@ -1,5 +1,6 @@
 import { fetch } from 'undici';
 import type { SiteAdapter, WebFetchResult } from './types.js';
+import { sessionCookieFor } from './providers/http-fetch.js';
 
 /**
  * 站点适配器：有些站点的页面被反爬挡住（403 / 登录墙），但它的公开 API 仍可读。
@@ -113,6 +114,43 @@ export function renderZhihuMember(member: Record<string, unknown>, opts: { apiUr
 }
 
 /**
+ * 「某用户获赞最高的回答属于什么领域」这类题，光有计数答不出来：
+ * 必须知道他的高赞回答挂在哪类问题下。这里按赞同数排序取前几条，
+ * 再回到问题页抠该问题的话题标签（接口 /questions/{id} 需要签名，页面 HTML 反而能读）。
+ */
+export function renderZhihuTopAnswers(
+  answers: Array<{ title?: string; qid?: string; topics?: string[]; created?: number }>,
+  opts: { token: string; apiUrl?: string; topicSource?: string } = { token: '' },
+): string {
+  if (!answers.length) return '';
+  const lines = [
+    `知乎用户「${opts.token}」按赞同数从高到低的前 ${answers.length} 个回答`,
+    '来源：api/v4/members/<token>/answers?sort_by=voteups（注意：order_by=voteups 是无效参数，会退回按时间排序）',
+  ];
+  answers.forEach((a, i) => {
+    const bits = [`${i + 1}. ${a.title || '(无标题)'}`];
+    if (a.qid) bits.push(`qid=${a.qid}`);
+    if (a.created) bits.push(`发布于 ${shanghaiNow(new Date(a.created * 1000))}`);
+    lines.push(bits.join(' · '));
+    if (a.topics?.length) lines.push(`   该问题的话题标签：${a.topics.join('、')}`);
+    else lines.push('   该问题的话题标签：未取到');
+  });
+  lines.push('');
+  lines.push('提示：问「属于哪个领域/话题」时，答案就是上面那个话题标签本身，优先取最靠前那条回答的话题。');
+  if (opts.topicSource) lines.push(`话题来源：${opts.topicSource}`);
+  if (opts.apiUrl) lines.push(`接口：${opts.apiUrl}`);
+  return lines.join('\n');
+}
+
+/** 从问题页 HTML 里抠话题名（页面里是 "topics":[{..."name":"xxx"...}]） */
+export function topicsFromQuestionHtml(html: string): string[] {
+  const m = html.match(/"topics"\s*:\s*\[(.{0,4000}?)\]/s);
+  if (!m) return [];
+  const names = [...m[1].matchAll(/"name"\s*:\s*"([^"]{1,24})"/g)].map(x => x[1]);
+  return [...new Set(names)].slice(0, 6);
+}
+
+/**
  * 知乎用户主页适配器：命中 /people/{token} 时改走公开 API。
  * 失败返回 null，让 WebService 回退到通用 HTML 抓取。
  */
@@ -130,6 +168,8 @@ export function createZhihuMemberAdapter(): SiteAdapter {
 
       const include = Object.keys(ZHIHU_COUNT_FIELDS).join(',');
       const apiUrl = `https://www.zhihu.com/api/v4/members/${encodeURIComponent(token)}?include=${include}`;
+      const cookie = sessionCookieFor('https://www.zhihu.com/');
+      const deadline = Date.now() + Math.min(opts.timeoutMs, 12_000);
 
       const res = await fetch(apiUrl, {
         headers: {
@@ -137,6 +177,7 @@ export function createZhihuMemberAdapter(): SiteAdapter {
           Accept: 'application/json, text/plain, */*',
           'Accept-Language': 'zh-CN,zh;q=0.9',
           Referer: `https://www.zhihu.com/people/${encodeURIComponent(token)}`,
+          ...cookie,
         },
         signal: AbortSignal.timeout(opts.timeoutMs),
       });
@@ -154,13 +195,66 @@ export function createZhihuMemberAdapter(): SiteAdapter {
       // 知乎的失败响应是 { error: {...} }，没有计数就交给通用抓取再试
       if (json.error || typeof json.name !== 'string') return null;
 
+      let content = renderZhihuMember(json, { apiUrl });
+      const answersUrl = `https://www.zhihu.com/api/v4/members/${encodeURIComponent(token)}/answers?include=data%5B%2A%5D.question.title&limit=5&offset=0&sort_by=voteups`;
+      try {
+        const ares = await fetch(answersUrl, {
+          headers: {
+            'User-Agent': MOBILE_UA,
+            Accept: 'application/json, text/plain, */*',
+            'Accept-Language': 'zh-CN,zh;q=0.9',
+            Referer: `https://www.zhihu.com/people/${encodeURIComponent(token)}/answers`,
+            ...cookie,
+          },
+          signal: AbortSignal.timeout(Math.max(2_000, Math.min(8_000, deadline - Date.now()))),
+        });
+        if (ares.ok) {
+          const ajson = (await ares.json()) as { data?: Array<Record<string, unknown>> };
+          const list = (ajson.data ?? []).map(a => {
+            const q = (a.question ?? {}) as Record<string, unknown>;
+            return {
+              title: typeof q.title === 'string' ? q.title : '',
+              qid: q.id != null ? String(q.id) : '',
+              created: typeof a.created_time === 'number' ? a.created_time : undefined,
+              topics: [] as string[],
+            };
+          });
+          // 只给最靠前两条回问题页抓话题，避免把整个预算耗在这里
+          for (const item of list.slice(0, 2)) {
+            if (!item.qid || Date.now() > deadline) continue;
+            try {
+              const qres = await fetch(`https://www.zhihu.com/question/${item.qid}`, {
+                headers: {
+                  'User-Agent': MOBILE_UA,
+                  'Accept-Language': 'zh-CN,zh;q=0.9',
+                  Referer: 'https://www.zhihu.com/',
+                  ...cookie,
+                },
+                signal: AbortSignal.timeout(Math.max(2_000, Math.min(6_000, deadline - Date.now()))),
+              });
+              if (qres.ok) item.topics = topicsFromQuestionHtml(await qres.text());
+            } catch {
+              // 话题取不到就留空，不阻断整页
+            }
+          }
+          const extra = renderZhihuTopAnswers(list, {
+            token,
+            apiUrl: answersUrl,
+            topicSource: `https://www.zhihu.com/question/<qid> 页面的 topics 字段`,
+          });
+          if (extra) content = `${content}\n\n${extra}`;
+        }
+      } catch {
+        // 高赞回答列表失败不影响主页计数
+      }
+
       return {
         url: url.toString(),
         finalUrl: apiUrl,
         status: res.status,
         contentType: 'application/json',
         title: `知乎用户 ${String(json.name)}`,
-        content: renderZhihuMember(json, { apiUrl }),
+        content,
         truncated: body.length >= 200_000,
         bytes: body.length,
       };

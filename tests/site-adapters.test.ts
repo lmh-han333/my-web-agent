@@ -7,7 +7,9 @@ import {
   renderWeiboStatus,
   renderWeiboTimeline,
   renderZhihuMember,
+  renderZhihuTopAnswers,
   shanghaiNow,
+  topicsFromQuestionHtml,
   weiboDate,
   weiboImageUrl,
   weiboProfileTarget,
@@ -183,11 +185,35 @@ test('renderWeiboTimeline: 空时间线要明说，不能装作有内容', () =>
   assert.match(text, /没有返回任何帖子/);
 });
 
-test('weibo-profile 适配器只认主页，不抢单条帖子的活', () => {
-  const a = createWeiboProfileAdapter();
+test('weibo-profile 适配器只认主页，不抢单条帖子的活', () => {  const a = createWeiboProfileAdapter();
   assert.equal(a.id, 'weibo-profile');
   assert.equal(a.match(new URL('https://weibo.com/u/7398784815')), true);
   assert.equal(a.match(new URL('https://weibo.com/7398784815')), true);
   assert.equal(a.match(new URL('https://weibo.com/2/detail/5376109107480845')), false);
   assert.equal(a.match(new URL('https://www.zhihu.com/people/x')), false);
+});
+
+test('topicsFromQuestionHtml: 从问题页抠话题名', () => {
+  const html =
+    '<script>"topics":[{"id":"1","name":"商业模式","type":"topic"},{"id":"2","name":"胖东来超市"},' +
+    '{"id":"1","name":"商业模式"}],"other":[{"name":"不该被读到的"}]</script>';
+  assert.deepEqual(topicsFromQuestionHtml(html), ['商业模式', '胖东来超市']);
+  assert.deepEqual(topicsFromQuestionHtml('<html>没有 topics</html>'), []);
+});
+
+test('renderZhihuTopAnswers: 高赞回答要带话题，并说明排序来源', () => {
+  const text = renderZhihuTopAnswers(
+    [
+      { title: '胖东来的模式为什么难以复制？', qid: '2039483929061741736', topics: ['商业模式', '胖东来超市'] },
+      { title: '如何评价豫东战役（1948）?', qid: '652524653', created: 1600000000 },
+    ],
+    { token: 'wang-wu-di-70-48' },
+  );
+  assert.match(text, /按赞同数从高到低/);
+  assert.match(text, /sort_by=voteups/);
+  assert.match(text, /1\. 胖东来的模式为什么难以复制？/);
+  assert.match(text, /该问题的话题标签：商业模式、胖东来超市/);
+  assert.match(text, /该问题的话题标签：未取到/);
+  // 一条都没有时不要产出空壳段落
+  assert.equal(renderZhihuTopAnswers([], { token: 'x' }), '');
 });
