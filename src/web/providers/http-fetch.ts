@@ -73,6 +73,7 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
       let res: Awaited<ReturnType<typeof fetch>> | null = null;
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < 2; attempt += 1) {
+        const attemptStarted = Date.now();
         try {
           res = await fetch(target, {
             redirect: 'follow',
@@ -95,6 +96,10 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
             if (HARD_NET_ERR.test(sig)) unreachableHosts.set(host, (unreachableHosts.get(host) ?? 0) + 1);
             throw e;
           }
+          // 超时重试只在「这次很快就失败」时做。实测 alignment.anthropic.com 同一个页面
+          // 三次下载分别是 9s / 8s / 25s —— 抖的是服务端，慢失败再等一轮还是慢，
+          // 只是把 15s×2 的预算白烧掉；快失败（DNS 刚通、连接被打断）才值得立刻再来一次。
+          if (Date.now() - attemptStarted > perTry * 0.5) break;
         }
       }
       if (!res) {

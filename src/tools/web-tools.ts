@@ -120,9 +120,9 @@ export function createWebFetchTool(web: WebService, opts: { maxChars?: number } 
       const links = args.links === true || args.links === 'true';
       const find = typeof args.find === 'string' ? args.find.trim() : '';
       const want = clamp(Number(args.max_chars ?? returnCap), 500, 20000);
-      // 慢站（实测有整页下载要 19~31 秒的博客）给足单次窗口，provider 内部对超时自动重试一次；
-      // 15s × 2 是上限，既够等冷启动，也不至于在被封锁的站点上把预算耗光
-      const r = await web.fetch({ url, maxChars: want, links, find: find || undefined, timeoutMs: 15_000 });
+      // 慢站（实测有整页下载要 19~31 秒的博客）给足单次窗口：一次给宽（20s），
+      // 超时后只在"这次是快速失败"时才重试——慢失败再等一轮纯属烧预算。
+      const r = await web.fetch({ url, maxChars: want, links, find: find || undefined, timeoutMs: 20_000 });
 
       const header = [
         `URL: ${r.finalUrl}${r.finalUrl !== url ? `（原始: ${url}）` : ''}`,
