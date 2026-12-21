@@ -116,7 +116,9 @@ export class Agent {
       lastReasoning = res.reasoning || lastReasoning;
 
       const candidate = pickAnswer(res.content, res.reasoning);
-      if (candidate && !looksLikeScratchpad(candidate)) this.bestCandidate = candidate;
+      // 看门狗最终交的就是 bestCandidate，所以"Retry once."这类套话绝不能存进来，
+      // 否则收尾兜底拦住了、看门狗那条路又漏出去（实测 ws-693D0F 又交了一次）。
+      if (candidate && !looksLikeScratchpad(candidate) && !isNonAnswer(candidate)) this.bestCandidate = candidate;
 
       const assistantMsg: ChatMessage = {
         role: 'assistant',
@@ -275,6 +277,7 @@ export class Agent {
 
   /** 给外部看门狗用：当前最像答案的一段文本（可能是答案，也可能还没成形） */
   peekAnswer(): string {
+    if (isNonAnswer(this.bestCandidate)) return '';
     return this.bestCandidate;
   }
 
