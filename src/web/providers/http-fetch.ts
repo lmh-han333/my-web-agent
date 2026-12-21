@@ -21,6 +21,24 @@ export interface HttpFetchOptions {
 }
 
 /**
+ * 本次运行里"网络层直接不通"的域名计数。
+ * 实测：国内机器抓 youtube / douyin 这类站是稳定 ECONNREFUSED，模型却会一遍遍重抓，
+ * 56 秒预算全耗在同一个死域名上，最后只能交占位符。同一个域名失败两次就拉黑，
+ * 让工具直接回一句"别再抓了、换来源"，把剩下的步数还给推理。
+ */
+const unreachableHosts = new Map<string, number>();
+const HARD_NET_ERR =
+  /ECONNREFUSED|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|EAI_AGAIN|ECONNRESET|EPROTO|CERT_|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|ETIMEDOUT|TIMED_OUT|AbortError|aborted/i;
+
+/** 把 undici 层层包裹的错误压成一段可匹配的文本（真码常常藏在 cause 里） */
+function netSig(e: unknown): string {
+  const err = e as Error & { code?: string; cause?: { code?: string; message?: string } };
+  return [err?.name, err?.message, err?.code, err?.cause?.code, err?.cause?.message]
+    .filter(Boolean)
+    .join(' ');
+}
+
+/**
  * 基础抓取后端：undici fetch + 跟随重定向 + 字符集识别 + HTML 转纯文本 + 长度截断。
  * 用 fetch 而不是 axios，是为了和搜索后端共用同一套 undici 依赖。
  */
@@ -38,6 +56,16 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
     async fetch(req: WebFetchRequest): Promise<WebFetchResult> {
       const target = parseHttpUrl(req.url);
       const perTry = req.timeoutMs ?? timeoutMs;
+      const host = new URL(target).hostname;
+
+      // 同一域名本次运行已连续失败两次：不再浪费一次 15s 超时，直接把"别抓了"回给模型
+      const strikes = unreachableHosts.get(host) ?? 0;
+      if (strikes >= 2) {
+        throw new Error(
+          `${host} 在本机网络不可达（本次运行已实测失败 ${strikes} 次）。不要再抓这个域名，` +
+            '改用搜索引擎摘要、镜像站或其它来源，否则会把时间耗光。',
+        );
+      }
 
       // 慢站重试：实测某个 102KB 的博文下载要 31 秒，默认窗口会直接超时；
       // 而同一次运行里同样的地址有时 8 秒就回来了 —— 这种抖动重试一次往往就过。
@@ -60,15 +88,22 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
           break;
         } catch (e) {
           lastErr = e;
-          const aborted =
-            (e as Error).name === 'AbortError' ||
-            /aborted|timeout|TIMED_OUT|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT/i.test(
-              `${(e as Error).message} ${(e as { code?: string }).code ?? ''}`,
-            );
-          if (!aborted) throw e;
+          const sig = netSig(e);
+          const aborted = /aborted|timeout|TIMED_OUT|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT/i.test(sig);
+          if (!aborted) {
+            // 记一次"这个域名真的不通"，两次之后上面的闸门就关上了
+            if (HARD_NET_ERR.test(sig)) unreachableHosts.set(host, (unreachableHosts.get(host) ?? 0) + 1);
+            throw e;
+          }
         }
       }
-      if (!res) throw lastErr;
+      if (!res) {
+        // 两次重试都没回来（多半是死域名一直挂着不响应），同样计一次，别让下一轮再从零等 30 秒
+        if (HARD_NET_ERR.test(netSig(lastErr))) {
+          unreachableHosts.set(host, (unreachableHosts.get(host) ?? 0) + 1);
+        }
+        throw lastErr;
+      }
 
       const contentType = res.headers.get('content-type') ?? '';
       const finalUrl = res.url || target;
