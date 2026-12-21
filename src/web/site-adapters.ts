@@ -358,6 +358,7 @@ async function attachListPictureText(posts: WeiboPost[], budgetMs: number): Prom
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
   if (!target?.picIds?.length) return;
 
+  target.picOcrTried = true;
   const startedAt = Date.now();
   for (const picId of target.picIds.slice(0, 2)) {
     const left = budgetMs - (Date.now() - startedAt);
@@ -388,7 +389,7 @@ function indentBlock(text: string, prefix = '    '): string {
  */
 export function renderWeiboStatus(
   status: Record<string, unknown>,
-  opts: { apiUrl?: string; picText?: string } = {},
+  opts: { apiUrl?: string; picText?: string; picOcrTried?: boolean } = {},
 ): string {
   const user = (status.user ?? {}) as Record<string, unknown>;
   const lines: string[] = [
@@ -407,7 +408,18 @@ export function renderWeiboStatus(
     lines.push('对上面任意图片地址再调用一次 web_fetch，就会返回图内文字。');
   }
   if (opts.picText) {
-    lines.push('', '[配图文字识别结果（OCR，可能有个别错字；名次和昵称按这里的原文读）]', indentBlock(opts.picText, ''));
+    lines.push(
+      '',
+      '[配图文字识别结果（OCR，可能有个别错字；名次和昵称按这里的原文读）]',
+      '榜单图一块通常是这样几行：名次 / 昵称 / 关注按钮 / 简介 / 上月互动数。',
+      '昵称是紧跟名次的那一行；写着「简介:」的那行是自我描述，不是昵称；混进来的英文编号、水印、链接也不算答案。',
+      indentBlock(opts.picText, ''),
+    );
+  } else if (opts.picOcrTried) {
+    lines.push(
+      '',
+      '[配图文字识别：代码已经替你对这张图识别过一次，没读出可用文字（艺术字或超时）；同一张图再抓一次也不会更好，别把"去抓图"当成结论]',
+    );
   }
 
   const rt = status.retweeted_status as Record<string, unknown> | undefined;
@@ -532,7 +544,7 @@ export function createWeiboStatusAdapter(): SiteAdapter {
         status: res.status,
         contentType: 'application/json',
         title: `微博 ${String((json.user as Record<string, unknown> | undefined)?.screen_name ?? id)}`,
-        content: renderWeiboStatus(json, { apiUrl, picText: probe.picText }),
+        content: renderWeiboStatus(json, { apiUrl, picText: probe.picText, picOcrTried: probe.picOcrTried }),
         truncated: body.length >= 300_000,
         bytes: body.length,
       };
@@ -622,6 +634,8 @@ export interface WeiboPost {
   picIds?: string[];
   /** 榜首/名单类帖子的配图 OCR 结果，渲染时直接给模型读 */
   picText?: string;
+  /** 已经替模型试过一次配图 OCR（成功或失败），避免模型对着同一张图反复抓 */
+  picOcrTried?: boolean;
 }
 
 /**
@@ -651,13 +665,26 @@ export function renderWeiboTimeline(
     p.pics.slice(0, 9).forEach((url, i) => lines.push(`  [图片: ${url} 说明:配图${i + 1}]`));
     if (p.picText) {
       lines.push('  [配图文字识别结果（OCR，可能有个别错字；名次和昵称按这里的原文读）]');
+      lines.push(
+        '  榜单图一块通常是这样几行：名次 / 昵称 / 关注按钮 / 简介 / 上月互动数。',
+        '  昵称是紧跟名次的那一行；写着「简介:」的那行是自我描述，不是昵称；混进来的英文编号、水印、链接也不算答案。',
+      );
       lines.push(indentBlock(p.picText));
+    } else if (p.picOcrTried) {
+      lines.push(
+        '  [配图文字识别：代码已经替你对这张图识别过一次，没读出可用文字（艺术字或超时）；同一张图再抓一次也不会更好，别把"去抓图"当成结论，用已有信息作答]',
+      );
     }
     lines.push('');
   }
   const hasOcr = posts.some(p => p.picText);
+  const ocrTried = posts.some(p => p.picOcrTried);
   if (hasOcr) {
     lines.push('提示：标了「配图文字识别结果」的那条帖子，榜单名次与人名就在那段文字里，直接读它作答，不用再抓图；');
+  } else if (ocrTried) {
+    lines.push(
+      '提示：榜单配图的文字识别已经由程序替你做过了，没读出可用文字。不要再抓同一张图，用正文已有的信息作答，或直接说明查不到；',
+    );
   } else {
     lines.push(
       '提示：榜单/名单/中奖公示这类内容基本只写在配图里，对配图地址再调用一次 web_fetch 就能拿到图内文字；图片地址里的字母数字串必须整段原样复制，改一个字符就会抓到占位图；',
@@ -732,7 +759,7 @@ async function resolveWeiboAccount(
 const WEIBO_PROFILE_PAGES = 4;
 const WEIBO_PROFILE_BUDGET_MS = 15_000;
 /** 榜单帖配图 OCR 的预算：单张 1080 宽图实测 10~15s，留够一次就够 */
-const WEIBO_OCR_BUDGET_MS = 15_000;
+const WEIBO_OCR_BUDGET_MS = 12_000;
 
 /** 微博账号主页适配器：主页 HTML 是空壳，改走时间线接口并把配图地址一起还给模型 */
 export function createWeiboProfileAdapter(): SiteAdapter {
@@ -773,6 +800,7 @@ export function createWeiboProfileAdapter(): SiteAdapter {
       const posts: WeiboPost[] = [];
       let lastApi = '';
       let bytes = 0;
+      let ocrSettled = false;
       const startPage = target.page ?? 1;
       for (let page = startPage; page < startPage + WEIBO_PROFILE_PAGES; page += 1) {
         const left = deadline - Date.now();
@@ -807,12 +835,18 @@ export function createWeiboProfileAdapter(): SiteAdapter {
             picIds,
           });
         }
+
+        // 第一页抓到榜单帖就地识别，别等翻完 4 页——翻页慢的时候 OCR 会被挤掉
+        if (!ocrSettled) {
+          await attachListPictureText(posts, WEIBO_OCR_BUDGET_MS);
+          if (posts.some(p => p.picText || p.picOcrTried)) ocrSettled = true;
+        }
       }
 
       if (!posts.length) return null;
 
-      // 榜单类帖子的答案在配图里：翻完时间线就地 OCR 一次，模型直接读文字
-      await attachListPictureText(posts, WEIBO_OCR_BUDGET_MS);
+      // 前面几页都没有榜单帖时，翻完再补一次（有图但正文不像榜单的情况留个兜底）
+      if (!ocrSettled) await attachListPictureText(posts, WEIBO_OCR_BUDGET_MS);
 
       return {
         url: url.toString(),

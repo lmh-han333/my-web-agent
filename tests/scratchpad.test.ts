@@ -56,6 +56,17 @@ test('looksLikeScratchpad：英文「要不要再搜一次」也判草稿', () =
   assert.equal(looksLikeScratchpad('Sustainable fishery.'), false);
 });
 
+test('looksLikeScratchpad：英文动作句（把下一步当答案）判草稿', () => {
+  // 实测 ws-693D0F 交的原话：标准答案是「来自宇宙的锦鲤」，它交了自己的下一步动作
+  assert.equal(looksLikeScratchpad('Fetch the second image (the榜单).'), true);
+  assert.equal(looksLikeScratchpad('Open the ranking image to read the name.'), true);
+  assert.equal(looksLikeScratchpad('Check page 2 for the November list.'), true);
+
+  // 正常结论不误判
+  assert.equal(looksLikeScratchpad('第一名叫「来自宇宙的锦鲤」，上月互动数 756。'), false);
+  assert.equal(looksLikeScratchpad('Climate change and environmental protection.'), false);
+});
+
 test('pickAnswer：content 优先，空则从思维链末尾取', () => {
   assert.equal(pickAnswer('结论：42', 'thinking...'), '结论：42');
   const salvaged = pickAnswer('', '第一行\n第二行\n第三行');

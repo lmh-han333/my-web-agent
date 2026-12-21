@@ -623,6 +623,16 @@ export function looksLikeScratchpad(text: string): boolean {
     /\b(try again|or search for|search for .{0,30}(instead|percentage)|should (also )?search|need to search|we could try|let me try|i'?ll try|can'?t find|cannot find|couldn'?t find|no results?)\b/i;
   if (englishMeta.test(t) && asciiRatio > 0.5) return true;
 
+  // 英文祈使句：模型把"下一步要做什么"当结论交了。
+  // 实测（bench 复盘）ws-693D0F 交的就是 `Fetch the second image (the榜单).`
+  // —— 25 个字母、2 个汉字、没有问号、也没触发上面的自我对话词，于是漏成了答案。
+  // 判据：以抓取/查看类动词开头 + 几乎全英文 + 句子很短。正常答案不会长这样。
+  const startsWithAction =
+    /^(fetch|get|open|read|check|search|find|look|visit|try|go|click|load|grab|extract|scroll|query|call|run|parse|ocr|download|request|see)\b/i.test(
+      t,
+    );
+  if (startsWithAction && asciiRatio > 0.8 && letters <= 60) return true;
+
   // 短句 + 以问号收尾 + 几乎没中文：是在自问，不是在回答
   if (asciiRatio > 0.85 && /\?\s*["'”’]?\s*$/.test(t) && letters >= 15) return true;
 
