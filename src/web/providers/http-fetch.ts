@@ -53,6 +53,7 @@ export function createHttpFetchProvider(opts: HttpFetchOptions = {}): WebFetchPr
               Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5',
               'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
               ...refererFor(target),
+              ...sessionCookieFor(target),
             },
             signal: AbortSignal.timeout(perTry),
           });
@@ -306,6 +307,36 @@ export function refererFor(target: string): Record<string, string> {
   }
   for (const rule of REFERER_RULES) {
     if (rule.host.test(host)) return { Referer: rule.referer };
+  }
+  return {};
+}
+
+/**
+ * 会话凭据（可选）：有的站点数据本身公开，但对"未登录访客"直接封接口
+ * （微博 weibo.com/ajax/* 未登录一律 403、跳登录页）。
+ *
+ * 只从环境变量读，仓库里不出现任何凭据；没配置时返回空对象，
+ * 抓取行为与原来逐字节一致 —— 缺省路径不承担任何凭据风险。
+ */
+const SESSION_COOKIE_RULES: Array<{ host: RegExp; env: string }> = [
+  { host: /(^|\.)(weibo\.com|weibo\.cn)$/i, env: 'WEIBO_COOKIE' },
+];
+
+export function sessionCookieFor(target: string): Record<string, string> {
+  let host = '';
+  try {
+    host = new URL(target).hostname;
+  } catch {
+    return {};
+  }
+  for (const rule of SESSION_COOKIE_RULES) {
+    if (!rule.host.test(host)) continue;
+    const raw = (process.env[rule.env] ?? '').trim();
+    if (!raw) return {};
+    // 只接受 k=v; k=v 形态，配置写错时宁可不带，也不要发出畸形请求头
+    const first = raw.split(';')[0].trim();
+    if (!/^[^=;\s]+=.+$/.test(first)) return {};
+    return { Cookie: raw };
   }
   return {};
 }

@@ -2,11 +2,15 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   ZHIHU_COUNT_FIELDS,
+  createWeiboProfileAdapter,
   createZhihuMemberAdapter,
   renderWeiboStatus,
+  renderWeiboTimeline,
   renderZhihuMember,
   shanghaiNow,
+  weiboDate,
   weiboImageUrl,
+  weiboProfileTarget,
   weiboStatusId,
   zhihuMemberToken,
 } from '../src/web/site-adapters.js';
@@ -114,4 +118,76 @@ test('shanghaiNow: 固定为 UTC+8 显示', () => {
 test('字段表包含核心计数项', () => {
   assert.ok('answer_count' in ZHIHU_COUNT_FIELDS);
   assert.equal(ZHIHU_COUNT_FIELDS.answer_count, '回答数');
+});
+
+test('weiboProfileTarget: 认出账号主页的各种写法', () => {
+  assert.equal(weiboProfileTarget('https://weibo.com/u/7398784815')?.uid, '7398784815');
+  assert.equal(weiboProfileTarget('https://weibo.com/7398784815')?.uid, '7398784815');
+  assert.equal(weiboProfileTarget('https://m.weibo.cn/u/7398784815')?.uid, '7398784815');
+  // 模型会直接猜接口地址
+  assert.equal(weiboProfileTarget('https://weibo.com/ajax/statuses/mymblog?uid=7398784815&page=1')?.uid, '7398784815');
+  // 昵称主页需要解码
+  assert.equal(
+    weiboProfileTarget('https://weibo.com/n/%E7%8E%8B%E8%80%85%E4%B8%96%E7%95%8C%E5%8C%85%E6%89%93%E5%90%AC')?.name,
+    '王者世界包打听',
+  );
+});
+
+test('weiboProfileTarget: page 参数决定从第几页开始翻', () => {
+  // 不写 page 就是第 1 页
+  assert.equal(weiboProfileTarget('https://weibo.com/u/7398784815')?.page, undefined);
+  assert.equal(weiboProfileTarget('https://weibo.com/ajax/statuses/mymblog?uid=7398784815&page=5')?.page, 5);
+  // 离谱的 page 直接忽略，别让模型把请求打到第 9999 页
+  assert.equal(weiboProfileTarget('https://weibo.com/ajax/statuses/mymblog?uid=7398784815&page=9999')?.page, undefined);
+  assert.equal(weiboProfileTarget('https://weibo.com/ajax/statuses/mymblog?uid=7398784815&page=0')?.page, undefined);
+});
+
+test('weiboProfileTarget: 单条帖子与别的站点返回 null', () => {
+  assert.equal(weiboProfileTarget('https://weibo.com/2/detail/5376109107480845'), null);
+  assert.equal(weiboProfileTarget('https://weibo.com/7398784815/O5h4XbYqA'), null);
+  assert.equal(weiboProfileTarget('https://www.zhihu.com/people/someone'), null);
+  assert.equal(weiboProfileTarget('not-a-url'), null);
+});
+
+test('weiboDate: 微博时间串转成 YYYY-MM-DD HH:mm', () => {
+  assert.equal(weiboDate('Tue Dec 01 17:30:00 +0800 2026'), '2026-12-01 17:30');
+  assert.equal(weiboDate('Sat Dec 05 10:00:00 +0800 2026'), '2026-12-05 10:00');
+  // 认不出来不要瞎猜
+  assert.equal(weiboDate('昨天'), '昨天');
+  assert.equal(weiboDate(undefined), '(未知)');
+});
+
+test('renderWeiboTimeline: 日期、mid、配图地址都要给到模型', () => {
+  const text = renderWeiboTimeline(
+    [
+      {
+        createdAt: '2026-12-01 17:30',
+        mid: '5371368045548039',
+        text: '11月互动榜单来咯~',
+        pics: [weiboImageUrl('0084IxUXly1ijlfivy7c4j30u01hctrx')],
+      },
+      { createdAt: '2026-11-25 10:00', mid: '5370000000000000', text: '日常', pics: [] },
+    ],
+    { uid: '7398784815', name: '王者世界包打听' },
+  );
+  assert.match(text, /王者世界包打听/);
+  assert.match(text, /2026-12-01 17:30 · mid=5371368045548039/);
+  assert.match(text, /wx1\.sinaimg\.cn\/large\/0084IxUXly1ijlfivy7c4j30u01hctrx\.jpg/);
+  // 最旧一条要说清楚，模型据此决定还要不要翻页
+  assert.match(text, /最旧一条发布于 2026-11-25 10:00/);
+  assert.match(text, /page=2/);
+});
+
+test('renderWeiboTimeline: 空时间线要明说，不能装作有内容', () => {
+  const text = renderWeiboTimeline([], { uid: '1' });
+  assert.match(text, /没有返回任何帖子/);
+});
+
+test('weibo-profile 适配器只认主页，不抢单条帖子的活', () => {
+  const a = createWeiboProfileAdapter();
+  assert.equal(a.id, 'weibo-profile');
+  assert.equal(a.match(new URL('https://weibo.com/u/7398784815')), true);
+  assert.equal(a.match(new URL('https://weibo.com/7398784815')), true);
+  assert.equal(a.match(new URL('https://weibo.com/2/detail/5376109107480845')), false);
+  assert.equal(a.match(new URL('https://www.zhihu.com/people/x')), false);
 });

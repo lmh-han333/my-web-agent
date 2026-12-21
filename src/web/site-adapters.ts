@@ -170,7 +170,7 @@ export function createZhihuMemberAdapter(): SiteAdapter {
 
 /** 当前内置的适配器列表 */
 export function defaultSiteAdapters(): SiteAdapter[] {
-  return [createZhihuMemberAdapter(), createWeiboStatusAdapter()];
+  return [createZhihuMemberAdapter(), createWeiboStatusAdapter(), createWeiboProfileAdapter()];
 }
 
 // ============ 微博单条状态 ============
@@ -318,7 +318,7 @@ export function createWeiboStatusAdapter(): SiteAdapter {
       const id = weiboStatusId(url.toString());
       if (!id) return null;
 
-      const cookie = await weiboVisitorCookie(opts.timeoutMs);
+      const cookie = weiboEnvCookie() || (await weiboVisitorCookie(opts.timeoutMs));
       if (!cookie) return null;
 
       const apiUrl = `https://weibo.com/ajax/statuses/show?id=${encodeURIComponent(id)}`;
@@ -354,6 +354,272 @@ export function createWeiboStatusAdapter(): SiteAdapter {
         content: renderWeiboStatus(json, { apiUrl }),
         truncated: body.length >= 300_000,
         bytes: body.length,
+      };
+    },
+  };
+}
+
+// ============ 微博账号时间线 ============
+
+/**
+ * 可选登录态：从环境变量读，没配置就退回访客 cookie。
+ *
+ * 为什么需要：单条帖子接口访客能读，但账号时间线（mymblog）对访客一律 403。
+ * 实测同一台机器、同一天：不登录 403，带登录态 200 且返回 253KB。
+ * 题目问「某账号某月榜单」时，没有时间线就根本定位不到那条帖子 ——
+ * 这不是"换个说法搜一下"能解决的，站内搜索也对访客关了门。
+ *
+ * 只认带 SUB 的完整登录态：只有 SUBP 的半截 cookie 会让服务端判成
+ * "会话不完整"，连原本能读的单条帖子都会变成 302 跳登录页。
+ */
+function weiboEnvCookie(): string {
+  const raw = (process.env.WEIBO_COOKIE ?? '').trim();
+  if (!raw) return '';
+  return /(?:^|;\s*)SUB=/.test(raw) ? raw : '';
+}
+
+/**
+ * 账号主页目标：从 URL 里取 uid 或昵称。
+ *
+ * 认这几种（模型实际会构造出来的形态）：
+ *   - weibo.com/u/<uid>、weibo.com/<uid>、m.weibo.cn/u/<uid>
+ *   - weibo.com/n/<昵称>（昵称主页，服务端 302 到 /u/<uid>）
+ *   - weibo.com/ajax/statuses/mymblog?uid=<uid>（模型直接猜接口时也认）
+ * 单条帖子（/detail/<id>、/<uid>/<id>）不是主页，返回 null。
+ */
+export function weiboProfileTarget(rawUrl: string): { uid?: string; name?: string; page?: number } | null {
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (!/(^|\.)weibo\.(com|cn)$/i.test(u.hostname)) return null;
+
+  // 显式给了 page 就从那一页开始翻：模型据此往更早的月份继续挖
+  const pageNo = Number(u.searchParams.get('page') ?? '');
+  const page = Number.isFinite(pageNo) && pageNo >= 1 && pageNo <= 60 ? Math.floor(pageNo) : undefined;
+
+  if (/\/ajax\/statuses\/mymblog$/i.test(u.pathname)) {
+    const uid = u.searchParams.get('uid') ?? '';
+    return /^\d{5,}$/.test(uid) ? { uid, page } : null;
+  }
+
+  const byUid = u.pathname.match(/^\/(?:u\/)?(\d{5,})\/?$/);
+  if (byUid) return { uid: byUid[1], page };
+
+  const byName = u.pathname.match(/^\/n\/([^/]+)\/?$/);
+  if (byName) {
+    try {
+      return { name: decodeURIComponent(byName[1]), page };
+    } catch {
+      return { name: byName[1], page };
+    }
+  }
+  return null;
+}
+
+const WEIBO_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/** 微博的 "Tue Dec 01 17:30:00 +0800 2026" → "2026-12-01 17:30"；认不出来就原样返回 */
+export function weiboDate(raw: unknown): string {
+  const s = String(raw ?? '').trim();
+  const m = /^\w{3}\s+(\w{3})\s+(\d{1,2})\s+(\d{2}:\d{2}):\d{2}\s+\+\d{4}\s+(\d{4})$/.exec(s);
+  if (!m) return s || '(未知)';
+  const mi = WEIBO_MONTHS.indexOf(m[1]);
+  if (mi < 0) return s;
+  const p = (n: string) => n.padStart(2, '0');
+  return `${m[4]}-${p(String(mi + 1))}-${p(m[2])} ${m[3]}`;
+}
+
+export interface WeiboPost {
+  createdAt: string;
+  mid: string;
+  text: string;
+  pics: string[];
+}
+
+/**
+ * 把时间线渲染成给模型读的文本。
+ *
+ * 每条都带日期、mid、正文和配图地址：榜单类内容只在图里，
+ * 所以图片地址必须原样给出，模型才能接着抓图做文字识别。
+ */
+export function renderWeiboTimeline(
+  posts: WeiboPost[],
+  opts: { uid: string; name?: string; apiUrl?: string; startPage?: number },
+): string {
+  const label = opts.name ? `「${opts.name}」` : '';
+  const startPage = opts.startPage ?? 1;
+  const lines = [
+    `微博账号${label}（uid ${opts.uid}）的公开时间线，按发布时间从新到旧`,
+    '来源：微博公开接口 ajax/statuses/mymblog（需要登录态；访客访问该接口一律 403，页面 HTML 只是 JS 空壳）',
+  ];
+  if (!posts.length) {
+    lines.push('（接口没有返回任何帖子）');
+    return lines.join('\n');
+  }
+  lines.push(`本页共 ${posts.length} 条（从第 ${startPage} 页起），最旧一条发布于 ${posts[posts.length - 1].createdAt}`, '');
+  for (const p of posts) {
+    lines.push(`${p.createdAt} · mid=${p.mid}`);
+    if (p.text) lines.push(`  正文：${p.text.slice(0, 220)}`);
+    p.pics.slice(0, 9).forEach((url, i) => lines.push(`  [图片: ${url} 说明:配图${i + 1}]`));
+    lines.push('');
+  }
+  lines.push('提示：榜单/名单/中奖公示这类内容基本只写在配图里，对配图地址再调用一次 web_fetch 就能拿到图内文字；');
+  lines.push(
+    `要找更早的帖子，把 page 加一继续抓（当前已到第 ${startPage} 页，下一抓 page=${startPage + 1}），直到覆盖题目要的月份为止。`,
+  );
+  if (opts.apiUrl) lines.push(`接口：${opts.apiUrl}`);
+  return lines.join('\n').trim();
+}
+
+/** 昵称 → uid：先试昵称主页的 302，再从站内搜索结果里找 uid 与昵称同现的位置 */
+async function resolveWeiboAccount(
+  name: string,
+  headers: Record<string, string>,
+  timeoutMs: number,
+): Promise<{ uid: string } | null> {
+  try {
+    const r = await fetch(`https://weibo.com/n/${encodeURIComponent(name)}`, {
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const loc = r.headers.get('location') ?? '';
+    const m = /\/u\/(\d{5,})/.exec(loc) ?? /\/(?:u\/)?(\d{5,})(?:[/?#]|$)/.exec(loc);
+    if (m) return { uid: m[1] };
+  } catch {
+    /* 302 拿不到就换搜索页 */
+  }
+
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  // 帖子搜索比用户搜索靠谱：用户搜索页对「Latin+中文」这种昵称经常分词分歪、
+  // 返回一堆无关用户；而帖子结果卡片里作者一定写成 name=<昵称>&uid=<uid>。
+  try {
+    const r = await fetch(`https://s.weibo.com/weibo?q=${encodeURIComponent(name)}`, {
+      headers: { ...headers, Referer: 'https://s.weibo.com/' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (r.ok) {
+      const html = (await r.text()).slice(0, 600_000);
+      const m =
+        new RegExp(`name=${esc}&uid=(\\d{5,})`).exec(html) ??
+        new RegExp(`uid=(\\d{5,})&name=${esc}`).exec(html);
+      if (m) return { uid: m[1] };
+    }
+  } catch {
+    /* 继续退到用户搜索 */
+  }
+
+  try {
+    const r = await fetch(`https://s.weibo.com/user?q=${encodeURIComponent(name)}`, {
+      headers: { ...headers, Referer: 'https://s.weibo.com/' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!r.ok) return null;
+    const html = (await r.text()).slice(0, 400_000);
+    // 结果卡片里 uid 与昵称写在同一个链接上；取附近出现昵称的那个 uid
+    for (const m of html.matchAll(/uid=(\d{5,})/g)) {
+      const at = m.index ?? 0;
+      const around = html.slice(Math.max(0, at - 260), at + 260);
+      if (around.includes(name)) return { uid: m[1] };
+    }
+  } catch {
+    /* 搜索页也不通就只能放弃 */
+  }
+  return null;
+}
+
+/** 时间线一次最多翻几页 / 总预算：翻太多页会把整题时间吃光 */
+const WEIBO_PROFILE_PAGES = 4;
+const WEIBO_PROFILE_BUDGET_MS = 15_000;
+
+/** 微博账号主页适配器：主页 HTML 是空壳，改走时间线接口并把配图地址一起还给模型 */
+export function createWeiboProfileAdapter(): SiteAdapter {
+  return {
+    id: 'weibo-profile',
+
+    match(url: URL): boolean {
+      return weiboProfileTarget(url.toString()) !== null;
+    },
+
+    async read(url: URL, opts: { timeoutMs: number }): Promise<WebFetchResult | null> {
+      const target = weiboProfileTarget(url.toString());
+      if (!target) return null;
+
+      const cookie = weiboEnvCookie() || (await weiboVisitorCookie(Math.min(opts.timeoutMs, 8_000)));
+      if (!cookie) return null;
+
+      const deadline = Date.now() + Math.min(opts.timeoutMs, WEIBO_PROFILE_BUDGET_MS);
+      const headers: Record<string, string> = {
+        'User-Agent': WEIBO_UA,
+        Accept: 'application/json, text/plain, */*',
+        Referer: 'https://weibo.com/',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+        Cookie: cookie,
+      };
+
+      let uid = target.uid ?? '';
+      let name = '';
+      if (!uid && target.name) {
+        const left = deadline - Date.now();
+        if (left < 2_000) return null;
+        const hit = await resolveWeiboAccount(target.name, headers, Math.min(left, 6_000));
+        if (!hit) return null;
+        uid = hit.uid;
+        name = target.name;
+      }
+
+      const posts: WeiboPost[] = [];
+      let lastApi = '';
+      let bytes = 0;
+      const startPage = target.page ?? 1;
+      for (let page = startPage; page < startPage + WEIBO_PROFILE_PAGES; page += 1) {
+        const left = deadline - Date.now();
+        if (left < 1_500) break;
+        const apiUrl = `https://weibo.com/ajax/statuses/mymblog?uid=${encodeURIComponent(uid)}&page=${page}&feature=0`;
+        lastApi = apiUrl;
+        let data: Record<string, unknown> | null = null;
+        try {
+          const res = await fetch(apiUrl, { headers, signal: AbortSignal.timeout(Math.min(left, 8_000)) });
+          if (!res.ok) break;
+          const body = await res.text();
+          bytes += body.length;
+          const json = JSON.parse(body) as Record<string, unknown>;
+          data = (json.data ?? null) as Record<string, unknown> | null;
+        } catch {
+          break;
+        }
+        const list = Array.isArray(data?.list) ? (data?.list as Array<Record<string, unknown>>) : [];
+        if (!list.length) break;
+        for (const it of list) {
+          const user = (it.user ?? {}) as Record<string, unknown>;
+          if (!name && typeof user.screen_name === 'string') name = user.screen_name;
+          posts.push({
+            createdAt: weiboDate(it.created_at),
+            mid: String(it.mid ?? it.id ?? ''),
+            text: String(it.text_raw ?? it.text ?? '')
+              .replace(/<[^>]+>/g, '')
+              .replace(/\s+/g, ' ')
+              .trim(),
+            pics: Array.isArray(it.pic_ids) ? it.pic_ids.map(pid => weiboImageUrl(String(pid))) : [],
+          });
+        }
+      }
+
+      if (!posts.length) return null;
+
+      return {
+        url: url.toString(),
+        finalUrl: lastApi,
+        status: 200,
+        contentType: 'application/json',
+        title: `微博账号 ${name || uid}`,
+        content: renderWeiboTimeline(posts, { uid, name: name || undefined, apiUrl: lastApi, startPage }),
+        truncated: bytes >= 300_000,
+        bytes,
       };
     },
   };

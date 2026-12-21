@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { createHttpFetchProvider, describeOcr, findWindows, refererFor } from '../src/web/providers/http-fetch.js';
+import { createHttpFetchProvider, describeOcr, findWindows, refererFor, sessionCookieFor } from '../src/web/providers/http-fetch.js';
 
 /** 本地起一个 http 服务，覆盖 utf-8 / gbk / 二进制 / 重定向 四种情况 */
 async function startServer(): Promise<{ base: string; close: () => Promise<void> }> {
@@ -151,8 +151,7 @@ test('http-fetch：超长正文会被截断，但保留结尾片段', async t =>
   assert.ok(r.content.length > 5, '结尾片段也要带出来');
 });
 
-test('findWindows：长文按关键词取命中处上下文', () => {
-  const filler = '无关内容。'.repeat(400);
+test('findWindows：长文按关键词取命中处上下文', () => {  const filler = '无关内容。'.repeat(400);
   const text = `${filler}the broad filter favors recall (3% of tokens), removing benign docs.${filler}`;
 
   const r = findWindows(text, 'broad filter', { window: 100 });
@@ -202,4 +201,29 @@ test('http-fetch：图床防盗链按域名补 Referer，普通站点不受影�
   assert.deepEqual(refererFor('https://example.com/a.jpg'), {});
   assert.deepEqual(refererFor('https://sinaimg.cn.evil.test/a.jpg'), {});
   assert.deepEqual(refererFor('not a url'), {});
+});
+
+test('sessionCookieFor：只有配了环境变量才带 cookie，缺省完全不变', () => {
+  const KEY = 'WEIBO_COOKIE';
+  const old = process.env[KEY];
+  try {
+    delete process.env[KEY];
+    // 没配置：任何站点都不加 cookie，抓取行为和原来一致
+    assert.deepEqual(sessionCookieFor('https://weibo.com/ajax/statuses/mymblog?uid=1'), {});
+    assert.deepEqual(sessionCookieFor('https://s.weibo.com/weibo?q=x'), {});
+
+    process.env[KEY] = 'SUB=_2AkMtest; SUBP=0033WrSXtest';
+    assert.deepEqual(sessionCookieFor('https://weibo.com/ajax/statuses/mymblog?uid=1'), {
+      Cookie: 'SUB=_2AkMtest; SUBP=0033WrSXtest',
+    });
+    // 只对微博系生效，别的站点不沾
+    assert.deepEqual(sessionCookieFor('https://www.zhanjiang.gov.cn/x.html'), {});
+
+    // 配置写坏（不是 k=v）宁可不发，也不要发畸形头
+    process.env[KEY] = 'garbage-without-equals';
+    assert.deepEqual(sessionCookieFor('https://weibo.com/x'), {});
+  } finally {
+    if (old == null) delete process.env[KEY];
+    else process.env[KEY] = old;
+  }
 });
